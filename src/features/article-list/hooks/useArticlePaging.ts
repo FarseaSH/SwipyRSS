@@ -1,7 +1,8 @@
 import { shouldSuppressTouchPress } from "@/components/touchPressFeedback";
 import { getBottomToolbar } from "@/components/toolbarGeometry";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { getFocusedArticleIds } from "./articleVisibility";
+import type { Article, ToolbarPosition } from "@/types";
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { measureArticlePage } from "./articleVisibility";
 
 const DRAG_SLOP = 6;
 const TOUCH_PRESS_DELAY_MS = 60;
@@ -24,12 +25,38 @@ type MaskGeometry = {
   bottomTop: number;
 };
 
-type WheelGesturePhase = "initial" | "consumed" | "armed";
+type PageGeometry = MaskGeometry & { offset: number };
+type CardPosition = { top: number; element: HTMLElement };
+type TrackGeometry = {
+  height: number;
+  cards: CardPosition[];
+  cardsById: Map<string, CardPosition>;
+  pages: Map<number, { anchor: string | null; geometry: PageGeometry }>;
+};
 
-export type ForwardPageResolution =
-  | { kind: "anchor"; articleId: string }
-  | { kind: "end" }
-  | { kind: "unavailable" };
+type WheelGesturePhase = "initial" | "consumed" | "armed";
+type PageVisibility = ReturnType<typeof measureArticlePage>;
+type ReadSnapshot = { batch: Set<string>; ids: string[] };
+const EMPTY_READ_PREVIEW: ReadonlySet<string> = new Set();
+const NO_READ_PREVIEW = { ids: EMPTY_READ_PREVIEW, previousIds: EMPTY_READ_PREVIEW };
+
+type PagingOptions = {
+  viewportRef: RefObject<HTMLDivElement | null>;
+  toolbarRef: RefObject<HTMLDivElement | null>;
+  pageOffsets: number[];
+  bottomMaskOffsets: number[];
+  articleIds: readonly string[];
+  articles: readonly Article[];
+  toolbarPosition: ToolbarPosition;
+  resetKey: string;
+  onPageDirection: (direction: 1 | -1) => void;
+  onAutoMarkRead?: (ids: string[]) => void;
+  contextMenu: {
+    enabled: boolean;
+    onLongPress: (articleId: string, x: number, y: number) => boolean;
+    onPagingStart: () => void;
+  };
+};
 
 /**
  * Editable controls retain their arrow-key behavior; list paging must not take over input focus.
@@ -70,7 +97,7 @@ function startsInSystemGestureArea(event: PointerEvent, viewport: HTMLElement): 
  * 读取静态分组的遮罩兜底；真实 DOM 可用时会按最终轨道偏移重新解析。
  */
 function getMaskGeometry(
-  viewport: HTMLDivElement,
+  viewportHeight: number,
   page: number,
   pageCount: number,
   bottomMaskOffsets: readonly number[],
@@ -78,8 +105,8 @@ function getMaskGeometry(
   return {
     topHeight: page > 0 ? TOP_EDGE_MASK_HEIGHT : 0,
     bottomTop: page < pageCount - 1
-      ? (bottomMaskOffsets[page] ?? viewport.clientHeight)
-      : viewport.clientHeight,
+      ? (bottomMaskOffsets[page] ?? viewportHeight)
+      : viewportHeight,
   };
 }
 
@@ -123,11 +150,26 @@ function applyMaskGeometry(
  * 指针拖动根据距离和速度吸附；触控板滚轮使用“消费一次、等待重新武装”
  * 的状态机，防止一次强惯性连续翻两页，又允许用户快速发起下一次手势。
  */
-export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, pageOffsets: number[], bottomMaskOffsets: number[], resetKey?: string | number, onPageDirection?: (direction: 1 | -1) => void, resolveForwardPageStart?: () => ForwardPageResolution, enabled = true, contextMenu?: {
-  enabled: boolean;
-  onLongPress: (articleId: string, x: number, y: number) => boolean;
-  onPagingStart: () => void;
-}) {
+export function useArticlePaging({
+  viewportRef, toolbarRef, pageOffsets, bottomMaskOffsets, articleIds, articles, toolbarPosition, resetKey,
+  onPageDirection, onAutoMarkRead, contextMenu,
+}: PagingOptions) {
+  const enabled = articles.length > 0;
+  const autoReadEnabled = enabled && onAutoMarkRead !== undefined;
+  const pageDirectionRef = useRef(onPageDirection);
+  const markReadRef = useRef(onAutoMarkRead);
+  const pendingReadIdsRef = useRef<Set<string> | null>(null);
+  const [readPreview, setReadPreview] = useState(NO_READ_PREVIEW);
+  useLayoutEffect(() => {
+    pageDirectionRef.current = onPageDirection;
+    markReadRef.current = onAutoMarkRead;
+  }, [onAutoMarkRead, onPageDirection]);
+  useLayoutEffect(() => {
+    // Each list owns its completed turns and any still in flight.
+    pendingReadIdsRef.current = autoReadEnabled ? new Set() : null;
+    setReadPreview(NO_READ_PREVIEW);
+    return () => { pendingReadIdsRef.current = null; };
+  }, [autoReadEnabled, resetKey]);
   const contextMenuRef = useRef(contextMenu);
   contextMenuRef.current = contextMenu;
   const cancelLongPressRef = useRef<() => void>(() => {});
@@ -138,9 +180,15 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
   const pageOffsetsRef = useRef(pageOffsets);
   const bottomMaskOffsetsRef = useRef(bottomMaskOffsets);
   const pageAnchorArticleIdsRef = useRef(new Map<number, string>());
+  const trackGeometryRef = useRef<TrackGeometry | null>(null);
+  const pageVisibilityRef = useRef<{ page: number; visibility: PageVisibility } | null>(null);
+  const measuredArticlesRef = useRef(articles);
+  const layoutRefreshFrameRef = useRef(0);
   const resetKeyRef = useRef(resetKey);
   const suppressClickRef = useRef(false);
   const stepPageRef = useRef<(direction: 1 | -1) => boolean>(() => false);
+  const interruptPagingRef = useRef<() => void>(() => {});
+  const refreshDragGeometryRef = useRef<() => void>(() => {});
   const [currentPage, setCurrentPage] = useState(0);
   const [settledPage, setSettledPage] = useState(0);
   const [leadingArticleId, setLeadingArticleId] = useState<string | null>(null);
@@ -162,74 +210,50 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
   const pageCountRef = useRef(pageCount);
   pageCountRef.current = pageCount;
 
-  /**
-   * The optional handoff article reuses its existing DOM on the continuous track instead of
-   * duplicating the card.
-   * 可选的接力文章直接复用连续轨道中的原 DOM，不复制卡片。
-   */
-  const resolvedPageOffset = useCallback((page: number) => {
-    const articleId = pageAnchorArticleIdsRef.current.get(page);
-    const track = trackRef.current;
-    if (articleId && track) {
-      const card = Array.from(track.querySelectorAll<HTMLElement>("[data-article-id]"))
-        .find((element) => element.dataset.articleId === articleId);
-      if (card) return Math.max(0, card.offsetTop - TOP_EDGE_MASK_HEIGHT);
-    }
-    return pageOffsetsRef.current[page] ?? 0;
+  const getTrackGeometry = useCallback((viewport: HTMLDivElement): TrackGeometry => {
+    if (trackGeometryRef.current) return trackGeometryRef.current;
+    const elements = trackRef.current?.querySelectorAll<HTMLElement>("[data-article-id]") ?? [];
+    const cards = Array.from(elements, (element) => ({ top: element.offsetTop, element }));
+    const cardsById = new Map(cards.map((card) => [card.element.dataset.articleId!, card]));
+    const geometry: TrackGeometry = { height: viewport.clientHeight, cards, cardsById, pages: new Map() };
+    trackGeometryRef.current = geometry;
+    return geometry;
   }, []);
 
   /**
-   * Use the target page's final track offset to locate the last article in the viewport and start
-   * the bottom mask there. Dynamic first-article anchors, mixed article heights, and masks then
-   * share the same coordinates.
-   *
-   * 使用目标页最终轨道偏移寻找视口内最后一个条目，并让底部遮罩从它开始。
-   * 这样动态首篇锚点、混合条目高度和遮罩始终共享同一套坐标。
+   * Resolve the snap offset and mask boundaries from the same card positions. The anchor may be
+   * the current screen's final article when the bottom toolbar obscures it.
    */
-  const resolvedMaskGeometry = useCallback((
+  const getPageGeometry = useCallback((
     viewport: HTMLDivElement,
     page: number,
-    pageCount: number,
-  ): MaskGeometry => {
-    const fallback = getMaskGeometry(
-      viewport,
-      page,
-      pageCount,
-      bottomMaskOffsetsRef.current,
-    );
-    if (page >= pageCount - 1) return fallback;
+    anchor = pageAnchorArticleIdsRef.current.get(page) ?? null,
+  ): PageGeometry => {
+    const { height, cards, cardsById, pages } = getTrackGeometry(viewport);
+    const cached = pages.get(page);
+    if (cached?.anchor === anchor) return cached.geometry;
 
-    const track = trackRef.current;
-    if (!track) return fallback;
-
-    const offset = resolvedPageOffset(page);
-    const visibleTrackEnd = offset + viewport.clientHeight;
-    let previewOffset: number | null = null;
-    let hasFollowingCard = false;
-    const cards = track.querySelectorAll<HTMLElement>("[data-article-id]");
-    for (const card of cards) {
-      if (card.offsetTop >= visibleTrackEnd) {
-        hasFollowingCard = true;
-        break;
+    const anchorCard = anchor === null ? undefined : cardsById.get(anchor);
+    const offset = anchorCard ? Math.max(0, anchorCard.top - TOP_EDGE_MASK_HEIGHT) : pageOffsetsRef.current[page] ?? 0;
+    const pageCount = pageCountRef.current;
+    const geometry = { offset, ...getMaskGeometry(height, page, pageCount, bottomMaskOffsetsRef.current) };
+    if (page < pageCount - 1) {
+      // Find the first card below the viewport in track order. Its predecessor is the preview.
+      let first = 0;
+      let end = cards.length;
+      while (first < end) {
+        const middle = (first + end) >>> 1;
+        if (cards[middle].top < offset + height) first = middle + 1;
+        else end = middle;
       }
-      if (card.offsetTop >= offset) previewOffset = card.offsetTop;
+      const preview = cards[first - 1];
+      if (preview && preview.top >= offset) {
+        geometry.bottomTop = first < cards.length ? preview.top - offset : height;
+      }
     }
-    if (previewOffset === null) return fallback;
-
-    // If all remaining articles already fit in the viewport, do not preemptively treat the last one
-    // as a next-screen preview. Actual text measurements when downward intent is confirmed
-    // determine whether toolbar obstruction requires another screen.
-    // 所有剩余文章都已经进入当前视口时，不预先把最后一篇当成下一屏预览。
-    // 是否需要因工具栏遮挡再翻一屏，由向下意图确认时的正文测量决定。
-    if (!hasFollowingCard) {
-      return { ...fallback, bottomTop: viewport.clientHeight };
-    }
-
-    return {
-      ...fallback,
-      bottomTop: Math.max(0, Math.min(viewport.clientHeight, previewOffset - offset)),
-    };
-  }, [resolvedPageOffset]);
+    pages.set(page, { anchor, geometry });
+    return geometry;
+  }, [getTrackGeometry]);
 
   /**
    * Synchronize masks, paging entry points, and reading boundaries on a stable view instead of
@@ -237,28 +261,57 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
    * 在稳定画面上同步遮罩、翻屏入口和阅读边界，不使用旧的末屏标志推断范围。
    */
   const refreshLayout = useCallback(() => {
+    window.cancelAnimationFrame(layoutRefreshFrameRef.current);
+    layoutRefreshFrameRef.current = 0;
     const viewport = viewportRef.current;
     const track = trackRef.current;
-    if (!viewport || !track || viewport.classList.contains("is-paging")) return;
+    if (!viewport || !track) return;
+    if (viewport.classList.contains("is-paging")) {
+      if (!trackGeometryRef.current) refreshDragGeometryRef.current();
+      return;
+    }
     const page = pageRef.current;
+    const geometry = getPageGeometry(viewport, page);
     track.style.transition = "none";
-    track.style.transform = `translate3d(0, ${-resolvedPageOffset(page)}px, 0)`;
-    applyMaskGeometry(viewport, resolvedMaskGeometry(viewport, page, pageCountRef.current));
-    const resolution = resolveForwardPageStart?.() ?? { kind: "unavailable" };
-    setHasNextPage(page < pageCountRef.current - 1 && resolution.kind !== "end");
-    const articleIds = getFocusedArticleIds(viewport);
+    track.style.transform = `translate3d(0, ${-geometry.offset}px, 0)`;
+    applyMaskGeometry(viewport, geometry);
+    const visibility = measureArticlePage(viewport, toolbarRef.current);
+    pageVisibilityRef.current = { page, visibility };
+    const { forward, focusedArticleIds } = visibility;
+    setHasNextPage(page < pageCountRef.current - 1 && forward.kind !== "end");
+    if (page > 0) getPageGeometry(viewport, page - 1);
+    if (page < pageCountRef.current - 1 && forward.kind !== "end") {
+      getPageGeometry(viewport, page + 1, forward.kind === "anchor" ? forward.articleId : null);
+    }
     // If the toolbar obscures the final article, repeat it on the next screen; it remains clickable
     // but cannot yet count as fully read.
     // 工具栏遮住末篇时，下一屏会重复这篇；可点击，但不能提前算作已经完整阅读。
-    const nextAnchorIndex = resolution.kind === "anchor" ? articleIds.indexOf(resolution.articleId) : -1;
-    const readIds = nextAnchorIndex >= 0 ? articleIds.slice(0, nextAnchorIndex) : articleIds;
+    const nextAnchorIndex = forward.kind === "anchor" ? focusedArticleIds.indexOf(forward.articleId) : -1;
+    const readIds = nextAnchorIndex >= 0 ? focusedArticleIds.slice(0, nextAnchorIndex) : focusedArticleIds;
     const lastReadArticleId = readIds.at(-1) ?? null;
     setVisiblePage((previous) => previous?.page === page
       && previous.lastReadArticleId === lastReadArticleId
-      && previous.articleIds.length === articleIds.length
-      && previous.articleIds.every((id, index) => id === articleIds[index])
-      ? previous : { page, articleIds, lastReadArticleId });
-  }, [resolveForwardPageStart, resolvedMaskGeometry, resolvedPageOffset, viewportRef]);
+      && previous.articleIds.length === focusedArticleIds.length
+      && previous.articleIds.every((id, index) => id === focusedArticleIds[index])
+      ? previous : { page, articleIds: focusedArticleIds, lastReadArticleId });
+  }, [getPageGeometry, toolbarRef, viewportRef]);
+
+  const scheduleLayoutRefresh = useCallback(() => {
+    // Invalidate immediately so input before the next frame cannot use old geometry.
+    pageVisibilityRef.current = null;
+    window.cancelAnimationFrame(layoutRefreshFrameRef.current);
+    layoutRefreshFrameRef.current = window.requestAnimationFrame(refreshLayout);
+  }, [refreshLayout]);
+
+  useLayoutEffect(() => {
+    const previous = measuredArticlesRef.current;
+    measuredArticlesRef.current = articles;
+    if (previous.length !== articles.length || articles.some((article, index) => {
+      const old = previous[index];
+      return old !== article && (old.id !== article.id || old.title !== article.title
+        || old.summaryText !== article.summaryText || old.isRead !== article.isRead);
+    })) scheduleLayoutRefresh();
+  }, [articles, scheduleLayoutRefresh]);
 
   /**
    * After regrouping by height, move without animation to the page containing the original anchor
@@ -268,6 +321,7 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
    * 这个操作只修正布局位置，不重置滚轮的消费和惯性状态。
    */
   const repositionToPage = useCallback((requestedPage: number, anchorArticleId?: string) => {
+    interruptPagingRef.current();
     let nextPage = Math.max(
       0,
       Math.min(Math.max(0, pageCountRef.current - 1), requestedPage),
@@ -277,7 +331,7 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       const cards = Array.from(trackRef.current?.querySelectorAll<HTMLElement>("[data-article-id]") ?? []);
       const targetIndex = cards.findIndex((card) => card.dataset.articleId === anchorArticleId);
       if (viewport && targetIndex >= 0) {
-        const toolbar = getBottomToolbar(viewport.closest("section")?.querySelector<HTMLElement>(".floating-switch") ?? null);
+        const toolbar = getBottomToolbar(toolbarRef.current);
         const readingHeight = Math.max(TOP_EDGE_MASK_HEIGHT + cards[targetIndex].offsetHeight,
           toolbar
             ? Math.min(viewport.clientHeight, toolbar.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 8)
@@ -301,6 +355,7 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
         // 后续屏仍按真实文字边界推进；预留足够页码，不让静态页数提前截断这条路线。
         const capacity = Math.max(pageOffsetsRef.current.length, nextPage + cards.length - targetIndex);
         pageCountRef.current = capacity;
+        trackGeometryRef.current = null;
         setReturnPageCapacity(capacity);
       }
     }
@@ -309,16 +364,10 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
     setCurrentPage(nextPage);
     setSettledPage(nextPage);
 
-    const viewport = viewportRef.current;
-    const track = trackRef.current;
-    if (!viewport || !track) return nextPage;
-    track.style.transition = "none";
-    track.style.transform = `translate3d(0, ${-resolvedPageOffset(nextPage)}px, 0)`;
     setLeadingArticleId(pageAnchorArticleIdsRef.current.get(nextPage) ?? null);
-    applyMaskGeometry(viewport, resolvedMaskGeometry(viewport, nextPage, pageCountRef.current));
     refreshLayout();
     return nextPage;
-  }, [refreshLayout, resolvedMaskGeometry, resolvedPageOffset, viewportRef]);
+  }, [refreshLayout, toolbarRef, viewportRef]);
 
   /**
    * Let page controls such as edge-mask hot zones reuse the gesture state machine's current paging
@@ -332,11 +381,12 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
     stepPageRef.current(direction)
   ), []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!enabled) return;
-    const viewport = viewportRef.current;
+    const viewportElement = viewportRef.current;
     const track = trackRef.current;
-    if (!viewport || !track) return;
+    if (!viewportElement || !track) return;
+    const viewport = viewportElement;
 
     // Pointer drag state handles touch, pen, and mouse dragging.
     // 指针拖动状态：负责触摸、触控笔和鼠标拖拽。
@@ -366,34 +416,20 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
     let wheelTailEvents = 0;
     let pendingWheelDirection: 1 | -1 | 0 = 0;
     let pagingSettleTimer = 0;
-    let forwardAvailabilityFrame = 0;
+    let readBatchFrame = 0;
     let paging = false;
     let pagingSequence = 0;
-    let finishPagingAnimation: (() => void) | null = null;
+    let finishPagingAnimation: ((completed: boolean) => void) | null = null;
+    let dragDeparture: ReturnType<typeof captureDeparture> | null = null;
+    let dragGeometry: { from: PageGeometry; next: PageGeometry; previous: PageGeometry } | null = null;
+    let previewIds = EMPTY_READ_PREVIEW;
+    let previewFrame = 0;
 
-    // Read track layout consistently from pageRef to avoid page jumps caused by delayed React
-    // state.
-    // 轨道布局统一从 pageRef 读取，避免 React state 延迟造成跳页。
-    const height = () => viewport.clientHeight;
-    const pageOffset = (page = pageRef.current) => resolvedPageOffset(page);
-    const pageMask = (page = pageRef.current) => resolvedMaskGeometry(
-      viewport,
-      page,
-      pageCountRef.current,
-    );
-    const moveMaskToPage = (page = pageRef.current, duration = 0) => {
-      applyMaskGeometry(viewport, pageMask(page), duration);
-    };
-    const interpolateMasks = (fromPage: number, toPage: number, progress: number) => {
-      const from = pageMask(fromPage);
-      const to = pageMask(toPage);
-      applyMaskGeometry(viewport, {
-        topHeight: from.topHeight + (to.topHeight - from.topHeight) * progress,
-        bottomTop: from.bottomTop + (to.bottomTop - from.bottomTop) * progress,
-      });
-    };
     const setPaging = (value: boolean) => {
       if (value) {
+        pageVisibilityRef.current = null;
+        window.cancelAnimationFrame(layoutRefreshFrameRef.current);
+        window.cancelAnimationFrame(readBatchFrame);
         window.clearTimeout(longPressTimer);
         contextMenuRef.current?.onPagingStart();
       }
@@ -431,9 +467,14 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       touchPressedCard.classList.add("touch-pressed");
       touchPressTimer = window.setTimeout(clearTouchPress, TOUCH_PRESS_FEEDBACK_MS);
     };
-    const translate = (offset = 0, duration = 0) => {
+    const translate = (offset: number, duration = 0) => {
       track.style.transition = duration > 0 ? `transform ${duration}ms ${PAGE_EASING}` : "none";
-      track.style.transform = `translate3d(0, ${-pageOffset() + offset}px, 0)`;
+      track.style.transform = `translate3d(0, ${-offset}px, 0)`;
+    };
+    const snapToCurrentPage = () => {
+      const geometry = getPageGeometry(viewport, pageRef.current);
+      translate(geometry.offset);
+      applyMaskGeometry(viewport, geometry);
     };
 
     /**
@@ -441,11 +482,9 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
      * content from temporarily unavailable measurements.
      * 根据真实内容边界锁定下一屏首篇，并明确区分到底与暂时无法测量。
      */
-    const preparePageAnchor = (direction: 1 | -1): boolean => {
-      if (direction < 0) return true;
+    const preparePageAnchor = (resolution: PageVisibility["forward"]): boolean => {
       const targetPage = Math.min(pageCountRef.current - 1, pageRef.current + 1);
       if (targetPage === pageRef.current) return false;
-      const resolution = resolveForwardPageStart?.() ?? { kind: "unavailable" };
       if (resolution.kind === "end") {
         setHasNextPage(false);
         return false;
@@ -459,15 +498,80 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       return true;
     };
 
-    /**
-     * Align the next-group hot zone with actual text boundaries once the page is stable.
-     * 在页面稳定后让下一组热区与真实正文边界保持一致。
-     */
-    const refreshForwardAvailability = () => {
-      window.cancelAnimationFrame(forwardAvailabilityFrame);
-      forwardAvailabilityFrame = window.requestAnimationFrame(() => {
-        forwardAvailabilityFrame = 0;
-        refreshLayout();
+    const captureDeparture = () => {
+      const batch = pendingReadIdsRef.current;
+      const cached = pageVisibilityRef.current;
+      const { forward, focusedArticleIds } = cached?.page === pageRef.current
+        ? cached.visibility
+        : measureArticlePage(viewport, toolbarRef.current);
+      // A repeated article belongs to the destination screen's reading range.
+      const anchorIndex = forward.kind === "anchor" ? focusedArticleIds.indexOf(forward.articleId) : -1;
+      const ids = anchorIndex >= 0 ? focusedArticleIds.slice(0, anchorIndex) : focusedArticleIds;
+      return { forward, readSnapshot: batch && ids.length ? { batch, ids } : null };
+    };
+
+    const getDragGeometry = () => {
+      const page = pageRef.current;
+      const from = getPageGeometry(viewport, page);
+      const forward = dragDeparture?.forward;
+      const next = forward && forward.kind !== "end" && page < pageCountRef.current - 1
+        ? getPageGeometry(viewport, page + 1, forward.kind === "anchor" ? forward.articleId : null)
+        : from;
+      const previous = page > 0 ? getPageGeometry(viewport, page - 1) : from;
+      return { from, next, previous };
+    };
+
+    const renderDrag = (geometry: NonNullable<typeof dragGeometry>, dy: number) => {
+      const { from } = geometry;
+      const to = dy < 0 ? geometry.next : geometry.previous;
+      const offset = from === to ? dy * 0.22 : dy;
+      const distance = Math.abs(to.offset - from.offset);
+      const progress = distance > 0 ? Math.min(1, Math.abs(offset) / distance) : 0;
+      translate(from.offset - offset);
+      applyMaskGeometry(viewport, {
+        topHeight: from.topHeight + (to.topHeight - from.topHeight) * progress,
+        bottomTop: from.bottomTop + (to.bottomTop - from.bottomTop) * progress,
+      });
+    };
+
+    refreshDragGeometryRef.current = () => {
+      if (!dragging) return;
+      dragGeometry = getDragGeometry();
+      renderDrag(dragGeometry, lastY - startY);
+    };
+
+    const showReadPreview = (edgeArticleId?: string) => {
+      const ids = new Set(pendingReadIdsRef.current);
+      if (edgeArticleId !== undefined) ids.add(edgeArticleId);
+      if (ids.size === previewIds.size && [...ids].every((id) => previewIds.has(id))) return;
+
+      const previousIds = new Set([...previewIds].filter((id) => !ids.has(id)));
+      previewIds = ids.size ? ids : EMPTY_READ_PREVIEW;
+      window.cancelAnimationFrame(previewFrame);
+      setReadPreview({ ids: previewIds, previousIds });
+      if (!previousIds.size) return;
+      // Keep the CSS transition disabled through the paint that clears the preview.
+      previewFrame = window.requestAnimationFrame(() => {
+        previewFrame = window.requestAnimationFrame(() => {
+          setReadPreview({ ids: previewIds, previousIds: EMPTY_READ_PREVIEW });
+        });
+      });
+    };
+
+    const scheduleReadBatch = () => {
+      window.cancelAnimationFrame(readBatchFrame);
+      const batch = pendingReadIdsRef.current;
+      if (!batch?.size || paging || document.hidden) return;
+
+      // Let the destination paint before changing the cards and unread counts.
+      readBatchFrame = window.requestAnimationFrame(() => {
+        readBatchFrame = window.requestAnimationFrame(() => {
+          if (paging || document.hidden || pendingReadIdsRef.current !== batch) return;
+          const ids = Array.from(batch);
+          batch.clear();
+          markReadRef.current?.(ids);
+          showReadPreview();
+        });
       });
     };
 
@@ -545,32 +649,52 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
      * completion path.
      * 将轨道吸附到目标页；transitionend 与超时兜底共用唯一完成出口。
      */
-    function settle(next: number, duration = PAGE_SETTLE_MS) {
+    function settle(next: number, duration: number, readSnapshot: ReadSnapshot | null) {
       cancelPagingCompletion();
       const sequence = pagingSequence;
+      const previousPage = pageRef.current;
+      const targetPage = Math.max(0, Math.min(Math.max(0, pageCountRef.current - 1), next));
+      const targetAnchor = pageAnchorArticleIdsRef.current.get(targetPage) ?? null;
+      const departure = targetPage > previousPage ? readSnapshot : null;
+      const geometry = getPageGeometry(viewport, targetPage);
+      if (departure && departure.batch === pendingReadIdsRef.current) {
+        // Only the outgoing card still visible under the destination's top mask changes early.
+        const edgeArticleId = departure.ids.at(-1)!;
+        const card = getTrackGeometry(viewport).cardsById.get(edgeArticleId);
+        if (card && card.top < geometry.offset + geometry.topHeight
+          && card.top + card.element.offsetHeight > geometry.offset) showReadPreview(edgeArticleId);
+      }
       setPaging(true);
-      pageRef.current = Math.max(0, Math.min(Math.max(0, pageCountRef.current - 1), next));
-      setCurrentPage(pageRef.current);
-      setLeadingArticleId(pageAnchorArticleIdsRef.current.get(pageRef.current) ?? null);
-      translate(0, duration);
-      moveMaskToPage(pageRef.current, duration);
+      pageRef.current = targetPage;
+      setCurrentPage(targetPage);
+      setLeadingArticleId(targetAnchor);
+      translate(geometry.offset, duration);
+      applyMaskGeometry(viewport, geometry, duration);
 
-      const complete = () => {
+      const complete = (completed: boolean) => {
         if (sequence !== pagingSequence) return;
-        window.clearTimeout(pagingSettleTimer);
-        finishPagingAnimation = null;
+        cancelPagingCompletion();
         settledPageRef.current = pageRef.current;
         setSettledPage(pageRef.current);
         setLeadingArticleId(pageAnchorArticleIdsRef.current.get(pageRef.current) ?? null);
-        // Commit the page already reached before calculating the buffered gesture's next first
-        // article from stable geometry.
-        // 先提交已经到达的页面，再从稳定几何位置计算缓冲手势的下一屏首篇。
-        if (flushPendingWheelPage()) return;
+        if (departure) {
+          if (completed && departure.batch === pendingReadIdsRef.current) {
+            for (const id of departure.ids) departure.batch.add(id);
+          }
+          showReadPreview();
+        }
         setPaging(false);
-        refreshForwardAvailability();
+        if (completed && pendingWheelDirection) {
+          // Measure the screen we just reached before starting the buffered turn.
+          refreshLayout();
+          if (flushPendingWheelPage()) return;
+        } else {
+          scheduleLayoutRefresh();
+        }
+        scheduleReadBatch();
       };
       finishPagingAnimation = complete;
-      pagingSettleTimer = window.setTimeout(complete, duration + PAGE_SETTLE_FALLBACK_MS);
+      pagingSettleTimer = window.setTimeout(() => complete(true), duration + PAGE_SETTLE_FALLBACK_MS);
     }
 
     /**
@@ -588,13 +712,14 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
      * snapping animation.
      * 从按钮或键盘请求移动一组，并统一发送方向和吸附动画。
      */
-    const requestPageStep = (direction: 1 | -1, allowDuringPaging = false): boolean => {
+    const requestPageStep = (direction: 1 | -1): boolean => {
       cancelPendingWheelPage();
       const next = Math.max(0, Math.min(pageCountRef.current - 1, pageRef.current + direction));
-      if (next === pageRef.current || (!allowDuringPaging && paging)) return false;
-      if (!preparePageAnchor(direction)) return false;
-      onPageDirection?.(direction);
-      settle(next);
+      if (next === pageRef.current || paging) return false;
+      const departure = direction > 0 ? captureDeparture() : null;
+      if (departure && !preparePageAnchor(departure.forward)) return false;
+      pageDirectionRef.current(direction);
+      settle(next, PAGE_SETTLE_MS, departure?.readSnapshot ?? null);
       return true;
     };
     stepPageRef.current = requestPageStep;
@@ -618,13 +743,14 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
         resetWheelCandidate();
         return false;
       }
-      if (!preparePageAnchor(direction)) {
+      const departure = direction > 0 ? captureDeparture() : null;
+      if (departure && !preparePageAnchor(departure.forward)) {
         resetWheelCandidate();
         return false;
       }
       consumeWheelGesture();
-      onPageDirection?.(direction);
-      settle(next, duration);
+      pageDirectionRef.current(direction);
+      settle(next, duration, departure?.readSnapshot ?? null);
       return true;
     }
     /**
@@ -672,6 +798,8 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       const previousPointerId = pointerId;
       pointerId = null;
       dragging = false;
+      dragDeparture = null;
+      dragGeometry = null;
       forwardBlocked = false;
       reportedDirection = 0;
       velocity = 0;
@@ -692,12 +820,19 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       suppressClickRef.current = true;
       if (dragging) {
         cancelPagingCompletion();
-        translate();
-        moveMaskToPage();
+        snapToCurrentPage();
         setPaging(false);
+        scheduleLayoutRefresh();
+        scheduleReadBatch();
       }
       releasePointer();
     };
+    const interruptPaging = () => {
+      pendingWheelDirection = 0;
+      cancelPointerGesture();
+      finishPagingAnimation?.(false);
+    };
+    interruptPagingRef.current = interruptPaging;
     // Pointer phase: determine vertical intent, then capture the pointer and move the track with
     // the drag.
     // 指针阶段：先判定纵向意图，再捕获指针并跟手移动轨道。
@@ -741,6 +876,9 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       if (Math.hypot(dx, dy) >= DRAG_SLOP) clearTouchPress();
       if (!dragging) {
         if (Math.abs(dy) < DRAG_SLOP || Math.abs(dy) <= Math.abs(dx)) return;
+        // Resolve from the departure screen even if the finger changes direction mid-drag.
+        dragDeparture = pageRef.current < pageCountRef.current - 1 ? captureDeparture() : null;
+        dragGeometry = getDragGeometry();
         dragging = true;
         suppressClickRef.current = true;
         cancelPagingCompletion();
@@ -757,22 +895,10 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       const atStaticEnd = pageRef.current === pageCountRef.current - 1 && direction > 0;
       if (!atStart && !atStaticEnd && direction !== reportedDirection) {
         reportedDirection = direction;
-        forwardBlocked = !preparePageAnchor(direction);
-        if (!forwardBlocked) onPageDirection?.(direction);
+        forwardBlocked = direction > 0 && dragDeparture !== null && !preparePageAnchor(dragDeparture.forward);
+        if (!forwardBlocked) pageDirectionRef.current(direction);
       }
-      const atEnd = atStaticEnd || (direction > 0 && forwardBlocked);
-      const dragOffset = atStart || atEnd ? dy * 0.22 : dy;
-      translate(dragOffset);
-      const targetPage = Math.max(
-        0,
-        Math.min(pageCountRef.current - 1, pageRef.current + (atEnd ? 0 : direction)),
-      );
-      const targetDistance = Math.abs(pageOffset(targetPage) - pageOffset(pageRef.current));
-      interpolateMasks(
-        pageRef.current,
-        targetPage,
-        targetDistance > 0 ? Math.min(1, Math.abs(dragOffset) / targetDistance) : 0,
-      );
+      if (dragGeometry) renderDrag(dragGeometry, dy);
     };
     const onPointerEnd = (event: PointerEvent) => {
       if (event.pointerId !== pointerId) return;
@@ -781,8 +907,11 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       const dy = event.clientY - startY;
       if (dragging) {
         const direction = dy < 0 ? 1 : -1;
-        const shouldMove = Math.abs(dy) > height() * 0.12 || Math.abs(velocity) > 0.55;
-        settle(shouldMove && !forwardBlocked ? pageRef.current + direction : pageRef.current);
+        const shouldMove = Math.abs(dy) > getTrackGeometry(viewport).height * 0.12 || Math.abs(velocity) > 0.55;
+        if (direction > 0 && shouldMove && reportedDirection !== direction && dragDeparture) {
+          forwardBlocked = !preparePageAnchor(dragDeparture.forward);
+        }
+        settle(shouldMove && !forwardBlocked ? pageRef.current + direction : pageRef.current, PAGE_SETTLE_MS, dragDeparture?.readSnapshot ?? null);
       }
       releasePointer();
     };
@@ -814,16 +943,15 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
      */
     const suspendInteraction = () => {
       cancelPendingWheelPage();
-      cancelPointerGesture();
+      interruptPaging();
       clearTouchPress();
-      finishPagingAnimation?.();
-      cancelPagingCompletion();
-      translate();
-      moveMaskToPage();
+      window.cancelAnimationFrame(readBatchFrame);
+      snapToCurrentPage();
       setPaging(false);
     };
     const onVisibilityChange = () => {
       if (document.hidden) suspendInteraction();
+      else scheduleReadBatch();
     };
     // Wheel phase: consume one page per actual gesture and buffer at most one subsequent gesture
     // during animation.
@@ -878,7 +1006,13 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
     };
     const onTrackTransitionEnd = (event: TransitionEvent) => {
       if (event.target !== track || event.propertyName !== "transform") return;
-      finishPagingAnimation?.();
+      finishPagingAnimation?.(true);
+    };
+    const onTrackTransitionCancel = (event: TransitionEvent) => {
+      if (event.target !== track || event.propertyName !== "transform" || !finishPagingAnimation) return;
+      // A cancellation from the preceding turn can arrive after its successor has started.
+      if (track.getAnimations?.().some((animation) => "transitionProperty" in animation && animation.transitionProperty === "transform")) return;
+      interruptPaging();
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (document.hidden) return;
@@ -897,15 +1031,17 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       requestPageStep(direction);
     };
     const onResize = () => {
-      translate();
-      moveMaskToPage();
-      refreshForwardAvailability();
+      trackGeometryRef.current = null;
+      interruptPaging();
+      snapToCurrentPage();
+      scheduleLayoutRefresh();
     };
 
     // Return to the first page when the scope changes; preserve the nearest possible page when only
     // the article count changes.
     // 范围变化回到第一页；仅文章数量变化时保留尽可能接近的页码。
     if (resetKeyRef.current !== resetKey) {
+      trackGeometryRef.current = null;
       setReturnPageCapacity(0);
       pageRef.current = 0;
       settledPageRef.current = 0;
@@ -918,9 +1054,8 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
     setCurrentPage(pageRef.current);
     setSettledPage(settledPageRef.current);
     setLeadingArticleId(pageAnchorArticleIdsRef.current.get(settledPageRef.current) ?? null);
-    translate();
-    moveMaskToPage();
-    refreshForwardAvailability();
+    snapToCurrentPage();
+    scheduleLayoutRefresh();
     // Register all native listeners in the same effect and clean them up in matching pairs.
     // 所有原生监听都在同一个 effect 中注册和成对清理。
     viewport.addEventListener("pointerdown", onPointerDown);
@@ -933,19 +1068,27 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
     viewport.addEventListener("wheel", onWheel, { passive: false });
     window.addEventListener("keydown", onKeyDown);
     track.addEventListener("transitionend", onTrackTransitionEnd);
+    track.addEventListener("transitioncancel", onTrackTransitionCancel);
     window.addEventListener("resize", onResize);
     window.addEventListener("blur", suspendInteraction);
+    window.addEventListener("focus", scheduleReadBatch);
     window.addEventListener("pagehide", suspendInteraction);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       stepPageRef.current = () => false;
+      interruptPagingRef.current = () => {};
+      refreshDragGeometryRef.current = () => {};
       window.clearTimeout(wheelIdleTimer);
-      window.cancelAnimationFrame(forwardAvailabilityFrame);
       clearTouchPress();
       cancelPointerGesture();
+      window.cancelAnimationFrame(layoutRefreshFrameRef.current);
+      trackGeometryRef.current = null;
+      pageVisibilityRef.current = null;
       window.clearTimeout(suppressClickTimer);
       suppressClickRef.current = false;
       cancelPagingCompletion();
+      window.cancelAnimationFrame(readBatchFrame);
+      window.cancelAnimationFrame(previewFrame);
       setPaging(false);
       viewport.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("pointerdown", onAdditionalPointer, true);
@@ -957,20 +1100,24 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       viewport.removeEventListener("wheel", onWheel);
       window.removeEventListener("keydown", onKeyDown);
       track.removeEventListener("transitionend", onTrackTransitionEnd);
+      track.removeEventListener("transitioncancel", onTrackTransitionCancel);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("blur", suspendInteraction);
+      window.removeEventListener("focus", scheduleReadBatch);
       window.removeEventListener("pagehide", suspendInteraction);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [enabled, onPageDirection, refreshLayout, resetKey, resolveForwardPageStart, resolvedMaskGeometry, resolvedPageOffset, viewportRef]);
+  }, [enabled, getPageGeometry, getTrackGeometry, refreshLayout, resetKey, scheduleLayoutRefresh, toolbarRef, viewportRef]);
 
   useLayoutEffect(() => {
     const maximumPage = Math.max(0, pageCount - 1);
     const viewport = viewportRef.current;
     const track = trackRef.current;
     if (!viewport || !track) return;
+    trackGeometryRef.current = null;
 
     if (pageRef.current > maximumPage) {
+      interruptPagingRef.current();
       // Clamp the target and stable page when articles are removed; preserve position when
       // preloading adds pages.
       // 文章减少时夹紧目标和稳定页；预加载增加页数时保留当前位置。
@@ -980,17 +1127,10 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
       setSettledPage(maximumPage);
     }
 
-    // Enter or leave toolbar dormancy when paging starts. Continue the track's original animation
-    // while the mask follows the new capsule's actual height, avoiding excessive masking followed
-    // by a jump when motion stops.
-    // 工具栏在翻组开始时进入或退出休眠；轨道继续原动画，遮罩单独追随
-    // 新胶囊的实际高度，避免先按完整工具栏遮住一大片、停止后再跳变。
     if (viewport.classList.contains("is-paging")) {
-      applyMaskGeometry(
-        viewport,
-        resolvedMaskGeometry(viewport, pageRef.current, pageCount),
-        CONTINUOUS_PAGE_SETTLE_MS,
-      );
+      // Refresh both sides of an active drag together. An in-flight snap keeps its endpoints
+      // until completion so a prefetch cannot retarget just the masks mid-transition.
+      scheduleLayoutRefresh();
       return;
     }
 
@@ -998,37 +1138,58 @@ export function useArticlePaging(viewportRef: RefObject<HTMLDivElement | null>, 
     // remains in the same group.
     // 测量结果改变但锚点仍在同组时，也要同步该组新的真实吸附偏移。
     refreshLayout();
-  }, [bottomMaskOffsets, pageCount, pageOffsets, refreshLayout, resolvedMaskGeometry, viewportRef]);
+  }, [articleIds, bottomMaskOffsets, pageCount, pageOffsets, refreshLayout, scheduleLayoutRefresh, viewportRef]);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     const track = trackRef.current;
     if (!enabled || !viewport || !track) return;
-    let frame = 0;
-    const schedule = () => {
-      window.cancelAnimationFrame(frame);
-      frame = window.requestAnimationFrame(refreshLayout);
-    };
     // Height-tier changes use CSS transitions; completing React measurement does not mean the
     // actual cards have stopped resizing.
     // 高度档位变化带有 CSS 过渡。React 测量结束不代表真实卡片已经停止变化。
-    const observer = new ResizeObserver(schedule);
+    const observer = new ResizeObserver((entries) => {
+      if (entries.some(({ target }) => target !== toolbar)) trackGeometryRef.current = null;
+      scheduleLayoutRefresh();
+    });
     observer.observe(viewport);
-    const toolbar = getBottomToolbar(viewport.closest("section")?.querySelector<HTMLElement>(".floating-switch") ?? null);
+    const toolbar = getBottomToolbar(toolbarRef.current);
     if (toolbar) observer.observe(toolbar);
     track.querySelectorAll<HTMLElement>("[data-article-id]").forEach((card) => observer.observe(card));
-    track.addEventListener("transitionend", schedule);
-    track.addEventListener("transitioncancel", schedule);
+
+    // A dormant toolbar can start obscuring text on hover or focus without changing size.
+    const toolbarChanges = toolbar ? new MutationObserver(scheduleLayoutRefresh) : null;
+    const onToolbarInteraction = () => {
+      if (toolbar?.classList.contains("dimmed")) scheduleLayoutRefresh();
+    };
+    const onToolbarTransition = (event: TransitionEvent) => {
+      if (event.target === toolbar && event.propertyName === "transform") scheduleLayoutRefresh();
+    };
+    if (toolbar) {
+      toolbarChanges?.observe(toolbar, { attributes: true, attributeFilter: ["class", "style"] });
+      toolbar.addEventListener("pointerenter", onToolbarInteraction);
+      toolbar.addEventListener("pointerleave", onToolbarInteraction);
+      toolbar.addEventListener("focusin", onToolbarInteraction);
+      toolbar.addEventListener("focusout", onToolbarInteraction);
+      toolbar.addEventListener("transitionend", onToolbarTransition);
+      toolbar.addEventListener("transitioncancel", onToolbarTransition);
+    }
+    document.fonts?.addEventListener("loadingdone", scheduleLayoutRefresh);
+    scheduleLayoutRefresh();
     return () => {
       observer.disconnect();
-      window.cancelAnimationFrame(frame);
-      track.removeEventListener("transitionend", schedule);
-      track.removeEventListener("transitioncancel", schedule);
+      toolbarChanges?.disconnect();
+      toolbar?.removeEventListener("pointerenter", onToolbarInteraction);
+      toolbar?.removeEventListener("pointerleave", onToolbarInteraction);
+      toolbar?.removeEventListener("focusin", onToolbarInteraction);
+      toolbar?.removeEventListener("focusout", onToolbarInteraction);
+      toolbar?.removeEventListener("transitionend", onToolbarTransition);
+      toolbar?.removeEventListener("transitioncancel", onToolbarTransition);
+      document.fonts?.removeEventListener("loadingdone", scheduleLayoutRefresh);
     };
-  }, [enabled, pageOffsets, refreshLayout, viewportRef]);
+  }, [articleIds, enabled, scheduleLayoutRefresh, toolbarPosition, toolbarRef, viewportRef]);
 
   return { viewportRef, trackRef, currentPage, settledPage, leadingArticleId, hasNextPage,
     focusedArticleIds: visiblePage?.page === currentPage ? visiblePage.articleIds : null,
     lastReadArticleId: visiblePage?.page === currentPage ? visiblePage.lastReadArticleId : null,
-    suppressClickRef, repositionToPage, stepPage };
+    readPreview, suppressClickRef, repositionToPage, stepPage };
 }

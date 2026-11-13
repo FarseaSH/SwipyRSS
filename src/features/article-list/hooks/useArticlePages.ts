@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type RefObject } from "react";
-import type { Article, ArticleCardLayout } from "@/types";
+import type { Article, ArticleHeightClass } from "@/types";
 
 const HEADER_AND_GUTTER = 88;
 const TOP_PREVIEW_SPACE = 49;
@@ -10,7 +10,8 @@ const TITLE_ONLY_ARTICLE_HEIGHT = 92;
 const STANDARD_ARTICLE_HEIGHT = 104;
 
 export type ArticlePage = {
-  articles: Article[];
+  startIndex: number;
+  endIndex: number;
   /**
    * The actual vertical position of the current group's first article on the continuous track.
    * 当前组第一篇文章在连续轨道中的真实纵向位置。
@@ -39,9 +40,9 @@ export type ArticlePage = {
  */
 function getArticleHeight(
   articleId: string,
-  layouts: Readonly<Record<string, ArticleCardLayout>>,
+  heights: Readonly<Record<string, ArticleHeightClass>>,
 ): number {
-  switch (layouts[articleId]?.heightClass) {
+  switch (heights[articleId]) {
     case "compact": return COMPACT_ARTICLE_HEIGHT;
     case "title-only": return TITLE_ONLY_ARTICLE_HEIGHT;
     default: return STANDARD_ARTICLE_HEIGHT;
@@ -59,21 +60,20 @@ function getArticleHeight(
  * 上一屏最后一篇正文再次成为下一屏首篇，由翻页时的真实文字遮挡检测决定。
  */
 function paginateArticles(
-  articles: Article[],
-  layouts: Readonly<Record<string, ArticleCardLayout>>,
+  articleIds: readonly string[],
+  heights: Readonly<Record<string, ArticleHeightClass>>,
   viewportHeight: number,
 ): ArticlePage[] {
   const pages: ArticlePage[] = [];
-  const articleHeights = articles.map((article) => getArticleHeight(article.id, layouts));
   const articleStarts: number[] = [];
   let trackHeight = TRACK_TOP_INSET;
-  for (const articleHeight of articleHeights) {
+  for (const id of articleIds) {
     articleStarts.push(trackHeight);
-    trackHeight += articleHeight;
+    trackHeight += getArticleHeight(id, heights);
   }
 
   let pageStartIndex = 0;
-  while (pageStartIndex < articles.length) {
+  while (pageStartIndex < articleIds.length) {
     const pageIndex = pages.length;
     const startOffset = articleStarts[pageStartIndex] ?? 0;
     const snapOffset = Math.max(
@@ -83,7 +83,7 @@ function paginateArticles(
     const visibleTrackEnd = snapOffset + viewportHeight;
     let lastVisibleIndex = pageStartIndex;
 
-    for (let index = pageStartIndex; index < articles.length; index += 1) {
+    for (let index = pageStartIndex; index < articleIds.length; index += 1) {
       if ((articleStarts[index] ?? trackHeight) >= visibleTrackEnd) break;
       lastVisibleIndex = index;
     }
@@ -93,9 +93,9 @@ function paginateArticles(
     // 视口末端的预览项留给下一组；极小视口也至少推进一篇，避免原地循环。
     const nextPageStartIndex = lastVisibleIndex > pageStartIndex
         ? lastVisibleIndex
-        : Math.min(articles.length, pageStartIndex + 1);
-    const hasNextPage = nextPageStartIndex < articles.length;
-    const pageEndIndex = hasNextPage ? nextPageStartIndex : articles.length;
+        : Math.min(articleIds.length, pageStartIndex + 1);
+    const hasNextPage = nextPageStartIndex < articleIds.length;
+    const pageEndIndex = hasNextPage ? nextPageStartIndex : articleIds.length;
     const pageEndOffset = articleStarts[pageEndIndex] ?? trackHeight;
 
     const bottomMaskOffset = hasNextPage
@@ -103,7 +103,8 @@ function paginateArticles(
       : viewportHeight;
 
     pages.push({
-      articles: articles.slice(pageStartIndex, pageEndIndex),
+      startIndex: pageStartIndex,
+      endIndex: pageEndIndex,
       startOffset,
       contentHeight: pageEndOffset - startOffset,
       snapOffset,
@@ -131,8 +132,15 @@ function paginateArticles(
 export function useArticlePages(
   viewportRef: RefObject<HTMLElement | null>,
   articles: Article[],
-  layouts: Readonly<Record<string, ArticleCardLayout>>,
-): ArticlePage[] {
+  heights: Readonly<Record<string, ArticleHeightClass>>,
+) {
+  const hasArticles = articles.length > 0;
+  const [previousIds, setPreviousIds] = useState(() => articles.map((article) => article.id));
+  let articleIds = previousIds;
+  if (previousIds.length !== articles.length || articles.some((article, index) => article.id !== previousIds[index])) {
+    articleIds = articles.map((article) => article.id);
+    setPreviousIds(articleIds);
+  }
   const [viewportHeight, setViewportHeight] = useState(() => {
     if (typeof window === "undefined") return 600;
     const windowHeight = window.visualViewport?.height ?? window.innerHeight;
@@ -140,19 +148,21 @@ export function useArticlePages(
   });
 
   useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!hasArticles || !viewport) return;
     /**
      * Update only when height actually changes to avoid unnecessary rerenders from ResizeObserver.
      * 只在高度确实变化时更新，避免 ResizeObserver 产生无意义重渲染。
      */
     const updateHeight = () => {
-      const measuredHeight = viewportRef.current?.clientHeight;
+      const measuredHeight = viewport.clientHeight;
       if (!measuredHeight) return;
       setViewportHeight((current) => current === measuredHeight ? current : measuredHeight);
     };
 
     const observer = new ResizeObserver(updateHeight);
     updateHeight();
-    if (viewportRef.current) observer.observe(viewportRef.current);
+    observer.observe(viewport);
     window.addEventListener("resize", updateHeight);
     window.visualViewport?.addEventListener("resize", updateHeight);
 
@@ -161,10 +171,11 @@ export function useArticlePages(
       window.visualViewport?.removeEventListener("resize", updateHeight);
       observer.disconnect();
     };
-  }, [viewportRef]);
+  }, [hasArticles, viewportRef]);
 
-  return useMemo(
-    () => paginateArticles(articles, layouts, viewportHeight),
-    [articles, layouts, viewportHeight],
+  const pages = useMemo(
+    () => paginateArticles(articleIds, heights, viewportHeight),
+    [articleIds, heights, viewportHeight],
   );
+  return { articleIds, pages };
 }

@@ -2,19 +2,17 @@ import type { ExternalArticleOpenOptions } from "@/platform/Platform";
 import type { TimeSection } from "../timeSections";
 import { ArrowUpToLine, CheckCheck, ChevronsRight, CornerLeftUp, Inbox, Menu, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { getBottomToolbar } from "@/components/toolbarGeometry";
 import { useListToolbarDismiss } from "../hooks/useListToolbarDismiss";
 import { ToolbarAnchor } from "@/components/ToolbarAnchor";
 import { FeedIcon } from "@/components/FeedIcon";
 import { ReadStateIcon } from "@/components/ReadStateIcon";
 import { SessionReadCountBadge, SessionStarredCountBadge, UnreadCountBadge } from "@/components/UnreadCountBadge";
-import type { Article, ArticleCardLayout, ArticleMode, Feed, FeedFolder, LoadMoreReason, NextListTarget, SwipeMarkReadMode, ToolbarPosition } from "@/types";
+import type { Article, ArticleHeightClass, ArticleMode, Feed, FeedFolder, LoadMoreReason, NextListTarget, SwipeMarkReadMode, ToolbarPosition } from "@/types";
 import { useArticlePages, type ArticlePage } from "../hooks/useArticlePages";
-import { useArticlePaging, type ForwardPageResolution } from "../hooks/useArticlePaging";
+import { useArticlePaging } from "../hooks/useArticlePaging";
 import { useListToolbarAutoCollapse } from "../hooks/useListToolbarAutoCollapse";
-import { getArticleTextRects } from "../hooks/articleVisibility";
 import { getReturnAnchor, getReturnVisibleArticleIds } from "../hooks/returnArticlePlacement";
-import { ArticleCard } from "./ArticleCard";
+import { ArticleCard, type ArticleOpenMode } from "./ArticleCard";
 import { shouldMarkAboveRead } from "../markReadAction";
 import { useArticleShortcutMode } from "../hooks/useArticleShortcutMode";
 import { unreadIdsThroughArticle } from "../contextMenu";
@@ -33,13 +31,14 @@ function isInteractiveShortcutTarget(target: EventTarget | null): boolean {
   return Boolean(control && !control.matches("article.article-card"));
 }
 
-const EMPTY_PAGE: ArticlePage = {
-  articles: [],
+const EMPTY_PAGES: ArticlePage[] = [{
+  startIndex: 0,
+  endIndex: 0,
   startOffset: 0,
   contentHeight: 0,
   snapOffset: 0,
   bottomMaskOffset: 0,
-};
+}];
 
 type Props = {
   articles: Article[];
@@ -198,7 +197,7 @@ export function ArticleListPage(props: Props) {
   const [markReadError, setMarkReadError] = useState("");
   const [pendingAboveReadIds, setPendingAboveReadIds] = useState<string[]>([]);
   const [loadMoreFailed, setLoadMoreFailed] = useState(false);
-  const [articleLayouts, setArticleLayouts] = useState<Record<string, ArticleCardLayout>>({});
+  const [articleHeights, setArticleHeights] = useState<Record<string, ArticleHeightClass>>({});
   const [orderedFolderFeedIds, setOrderedFolderFeedIds] = useState<string[]>([]);
   const [sourceNavigationDragging, setSourceNavigationDragging] = useState(false);
   const sourceOrderContextRef = useRef({ listKey: "", active: false });
@@ -320,16 +319,16 @@ export function ArticleListPage(props: Props) {
    * repeated pagination.
    * 保存文章测量结果；相同布局不创建新对象，避免引发重复分页。
    */
-  const recordArticleLayout = useCallback((articleId: string, layout: ArticleCardLayout) => {
-    setArticleLayouts((current) => {
-      const previous = current[articleId];
-      if (previous?.heightClass === layout.heightClass && previous.titleFitsOneLine === layout.titleFitsOneLine) return current;
-      return { ...current, [articleId]: layout };
+  const recordArticleLayout = useCallback((articleId: string, heightClass: ArticleHeightClass) => {
+    setArticleHeights((current) => {
+      if (current[articleId] === heightClass) return current;
+      return { ...current, [articleId]: heightClass };
     });
   }, []);
 
-  const pages = useArticlePages(viewportRef, props.articles, articleLayouts);
-  const safePages = pages.length ? pages : [EMPTY_PAGE];
+  const { articleIds, pages } = useArticlePages(viewportRef, props.articles, articleHeights);
+  const safePages = pages.length ? pages : EMPTY_PAGES;
+  const articleIndices = useMemo(() => new Map(articleIds.map((id, index) => [id, index])), [articleIds]);
   const pageOffsets = useMemo(
     () => safePages.map((page) => page.snapOffset),
     [safePages],
@@ -338,80 +337,6 @@ export function ArticleListPage(props: Props) {
     () => safePages.map((page) => page.bottomMaskOffset),
     [safePages],
   );
-  /**
-   * Determine the next screen's first article from the actual view. Repeat the last article if the
-   * opaque toolbar obscures half a line; ignore an untouched dormant toolbar. Do not use the precomputed
-   * group's last article, which may be wrong after repositioning.
-   *
-   * 从当前真实画面计算下一屏首篇：不透明工具栏遮住末篇半行时重复它，
-   * 未交互的休眠工具栏不算遮挡。不能用静态分组末篇，避免重复置顶后错位。
-   */
-  const resolveForwardPageStart = useCallback((): ForwardPageResolution => {
-    const toolbar = toolbarRef.current;
-    const viewport = viewportRef.current;
-    if (!toolbar || !viewport) return { kind: "unavailable" };
-
-    const cards = Array.from(viewport.querySelectorAll<HTMLElement>("[data-article-id]"));
-    const bottomMask = viewport.querySelector<HTMLElement>(".article-edge-control.next");
-    const topMask = viewport.querySelector<HTMLElement>(".article-edge-control.previous");
-    if (!cards.length || !bottomMask || !topMask) return { kind: "unavailable" };
-
-    const focusTop = topMask.getBoundingClientRect().bottom;
-    const focusBottom = bottomMask.getBoundingClientRect().top;
-
-    // An article counts as focused on this screen only when at least half a text line lies between
-    // the two masks.
-    // 至少有半行文字落在两块遮罩之间，才算这一屏真正聚焦过的文章。
-    let candidateIndex = -1;
-    let candidateRects: DOMRect[] = [];
-    cards.forEach((card, index) => {
-      const bounds = card.getBoundingClientRect();
-      if (bounds.top >= focusBottom || bounds.bottom <= focusTop) return;
-      const rects = getArticleTextRects(card);
-      const hasReadableLine = rects.some((lineRect) => {
-        const visibleHeight = Math.min(lineRect.bottom, focusBottom)
-          - Math.max(lineRect.top, focusTop);
-        return visibleHeight >= Math.max(10, lineRect.height * 0.5);
-      });
-      if (hasReadableLine) {
-        candidateIndex = index;
-        candidateRects = rects;
-      }
-    });
-    if (candidateIndex < 0) return { kind: "unavailable" };
-
-    const resolveArticle = (articleId: string | undefined): ForwardPageResolution => (
-      articleId ? { kind: "anchor", articleId } : { kind: "end" }
-    );
-
-    // Ignore an untouched dormant toolbar as an obstruction; use its actual rectangle again on
-    // hover or keyboard focus.
-    // 未交互的休眠工具栏不算遮挡；悬停或键盘聚焦时恢复按真实矩形判断。
-    const toolbarIsPassive = toolbar.classList.contains("dimmed")
-      && !toolbar.matches(":hover, :focus-within");
-    if (!getBottomToolbar(toolbar) || toolbarIsPassive) {
-      return resolveArticle(cards[candidateIndex + 1]?.dataset.articleId);
-    }
-
-    const toolbarRect = toolbar.getBoundingClientRect();
-    // Capsule corners are not fully filled; inset the horizontal bounds slightly when checking text
-    // overlap.
-    // 胶囊圆角处不是完整填充区，左右略微内收后再判断真实文字交叠。
-    const opaqueLeft = toolbarRect.left + 8;
-    const opaqueRight = toolbarRect.right - 8;
-    for (const lineRect of candidateRects) {
-      const overlapWidth = Math.min(lineRect.right, opaqueRight)
-        - Math.max(lineRect.left, opaqueLeft);
-      const overlapHeight = Math.min(lineRect.bottom, toolbarRect.bottom)
-        - Math.max(lineRect.top, toolbarRect.top);
-      const halfLineThreshold = Math.max(10, lineRect.height * 0.5);
-      if (overlapWidth >= 12 && overlapHeight >= halfLineThreshold) {
-        return resolveArticle(cards[candidateIndex]?.dataset.articleId);
-      }
-    }
-
-    return resolveArticle(cards[candidateIndex + 1]?.dataset.articleId);
-  }, []);
   const handlePageDirection = useCallback((direction: 1 | -1) => {
     setSwitchDimmed(props.toolbarPosition !== "bottom" || direction > 0);
     if (props.toolbarPosition !== "bottom" && !markingRead) setMarkReadConfirmationOpen(false);
@@ -436,9 +361,41 @@ export function ArticleListPage(props: Props) {
     contextMenu.open(articleId, x, y, input);
     return true;
   }, [contextEnabled, props.toolbarPosition, switchDimmed, collapseSideToolbar, contextMenu.open]);
-  const { trackRef, currentPage, settledPage, leadingArticleId, hasNextPage, focusedArticleIds, lastReadArticleId, suppressClickRef, repositionToPage, stepPage } = useArticlePaging(viewportRef, pageOffsets, bottomMaskOffsets, listKey, handlePageDirection, resolveForwardPageStart, props.articles.length > 0, {
-    enabled: contextEnabled, onLongPress: (articleId, x, y) => requestContextMenu(articleId, x, y, "touch"), onPagingStart: contextMenu.close,
+  const cardActionsRef = useRef({ props, requestContextMenu });
+  useLayoutEffect(() => {
+    cardActionsRef.current = { props, requestContextMenu };
+  }, [props, requestContextMenu]);
+  const cardActions = useMemo(() => ({
+    onContextMenu: (id: string, x: number, y: number) => { cardActionsRef.current.requestContextMenu(id, x, y); },
+    onHighlightEnd: (id: string) => {
+      setReturnSelection((selection) => selection?.id === id && selection.phase === "releasing" ? null : selection);
+    },
+    onOpen: (article: Article, mode: ArticleOpenMode) => {
+      const { onMarkRead, onOpenArticle, onOpenExternal } = cardActionsRef.current.props;
+      if (mode !== "reader" && article.articleUrl) {
+        // Open within the click to retain the browser's popup permission.
+        onOpenExternal(article.articleUrl, { preferForeground: mode === "original-foreground" });
+        onMarkRead([article.id]);
+        return;
+      }
+      setReturnSelection(null);
+      setHighlightCue(null);
+      onOpenArticle(article.id);
+    },
+    onToggleRead: (id: string) => cardActionsRef.current.props.onToggleRead(id),
+    onToggleStar: (id: string) => cardActionsRef.current.props.onToggleStar(id),
+  }), []);
+  const markOnSwipe = props.active && !props.autoCollapsePaused && !refreshingList
+    && (props.swipeMarkReadMode === "both" || props.swipeMarkReadMode === props.mode);
+  const { trackRef, currentPage, settledPage, leadingArticleId, hasNextPage, focusedArticleIds, lastReadArticleId, readPreview, suppressClickRef, repositionToPage, stepPage } = useArticlePaging({
+    viewportRef, toolbarRef, pageOffsets, bottomMaskOffsets, articleIds, articles: props.articles,
+    toolbarPosition: props.toolbarPosition, resetKey: listKey,
+    onPageDirection: handlePageDirection, onAutoMarkRead: markOnSwipe ? props.onMarkRead : undefined,
+    contextMenu: {
+      enabled: contextEnabled, onLongPress: (articleId, x, y) => requestContextMenu(articleId, x, y, "touch"), onPagingStart: contextMenu.close,
+    },
   });
+  const suppressCardClick = useCallback(() => suppressClickRef.current, [suppressClickRef]);
   /**
    * Replace the precomputed group start with the actual first article so current-group actions match the
    * articles in focus.
@@ -450,15 +407,15 @@ export function ArticleListPage(props: Props) {
       const ids = new Set(returnedIds);
       return props.articles.filter((article) => ids.has(article.id));
     }
-    const nominalArticles = safePages[pageIndex]?.articles ?? [];
-    if (!pageStartArticleId || nominalArticles[0]?.id === pageStartArticleId) return nominalArticles;
-
-    const startIndex = props.articles.findIndex((article) => article.id === pageStartArticleId);
-    if (startIndex < 0) return nominalArticles;
+    const nominalPage = safePages[pageIndex];
+    const startIndex = pageStartArticleId === null ? undefined : articleIndices.get(pageStartArticleId);
+    if (startIndex === undefined || startIndex === nominalPage?.startIndex) {
+      return nominalPage ? props.articles.slice(nominalPage.startIndex, nominalPage.endIndex) : [];
+    }
     return pageIndex >= safePages.length - 1
       ? props.articles.slice(startIndex)
-      : props.articles.slice(startIndex, startIndex + nominalArticles.length);
-  }, [props.articles, safePages]);
+      : props.articles.slice(startIndex, startIndex + nominalPage.endIndex - nominalPage.startIndex);
+  }, [articleIndices, props.articles, safePages]);
   const pageIsSettled = currentPage === settledPage;
   const currentPageArticles = useMemo(() => {
     if (!pageIsSettled || focusedArticleIds === null) return resolvePageArticles(currentPage, leadingArticleId);
@@ -498,10 +455,7 @@ export function ArticleListPage(props: Props) {
   useEffect(() => {
     if (props.toolbarPosition !== "bottom" && props.sidebarOpen) closeMarkReadConfirmation();
   }, [props.sidebarOpen, props.toolbarPosition, closeMarkReadConfirmation]);
-  const previousPageRef = useRef(currentPage);
-  const previousLeadingArticleIdRef = useRef(leadingArticleId);
-  const previousLayoutRef = useRef({ listKey, pages: safePages });
-  const layoutRepositionTargetRef = useRef<number | null>(null);
+  const previousLayoutRef = useRef({ listKey, articleIds, pages: safePages });
   const prefetchContextRef = useRef(listKey);
   const loadAttemptPageRef = useRef<string | null>(null);
   const localLoadInFlightRef = useRef(false);
@@ -549,26 +503,25 @@ export function ArticleListPage(props: Props) {
       // Start a new scope from its first group so the previous scope's page cannot flash in the
       // first frame.
       // 新范围总是从第一组开始，避免旧范围页码在首帧短暂露出。
-      if (currentPage !== 0) layoutRepositionTargetRef.current = 0;
       repositionToPage(0);
-      previousLayoutRef.current = { listKey, pages: safePages };
+      previousLayoutRef.current = { listKey, articleIds, pages: safePages };
       return;
     }
+    if (previousLayout.pages === safePages) return;
 
     // After regrouping for height-tier or viewport changes, continue showing the original page's
     // first article.
     // 高度档位或视口变化导致重新分组时，继续显示原页面的第一篇文章。
-    const anchorArticleId = previousLayout.pages[currentPage]?.articles[0]?.id;
-    if (anchorArticleId) {
-      const anchoredPage = safePages.findIndex((page) =>
-        page.articles.some((article) => article.id === anchorArticleId));
+    const previousPage = previousLayout.pages[currentPage];
+    const anchorIndex = previousPage ? articleIndices.get(previousLayout.articleIds[previousPage.startIndex]) : undefined;
+    if (anchorIndex !== undefined) {
+      const anchoredPage = safePages.findIndex((page) => page.startIndex <= anchorIndex && anchorIndex < page.endIndex);
       if (anchoredPage >= 0 && anchoredPage !== currentPage) {
-        layoutRepositionTargetRef.current = anchoredPage;
         repositionToPage(anchoredPage);
       }
     }
-    previousLayoutRef.current = { listKey, pages: safePages };
-  }, [currentPage, listKey, repositionToPage, safePages]);
+    previousLayoutRef.current = { listKey, articleIds, pages: safePages };
+  }, [articleIds, articleIndices, currentPage, listKey, repositionToPage, safePages]);
 
   // App consumes each return event once; remounting the list must not replay old notifications.
   // 返回事件由 App 消费一次，列表重新挂载不会再播放旧提示。
@@ -623,17 +576,13 @@ export function ArticleListPage(props: Props) {
         if (card.inert || !getReturnVisibleArticleIds(viewport, toolbarRef.current).includes(highlightCue.id)) {
           const anchorId = getReturnAnchor(viewport, toolbarRef.current, highlightCue.id);
           if (!anchorId) { cancel(); return; }
-          page = safePages.findIndex((group) => group.articles.some((article) => article.id === anchorId));
+          const anchorIndex = articleIndices.get(anchorId) ?? -1;
+          page = safePages.findIndex((group) => group.startIndex <= anchorIndex && anchorIndex < group.endIndex);
           // Keep access to the previous screen for a non-first article even if it still belongs to
           // the first precomputed group.
           // 非首篇需要保留“上一屏”的入口，即使它仍属于静态第一组。
           if (page === 0 && anchorId !== props.articles[0]?.id) page = Math.min(1, safePages.length - 1);
-          layoutRepositionTargetRef.current = page;
-          page = repositionToPage(page, anchorId);
-          // Resolve the actual return page using the new route; it may differ from the precomputed group
-          // index.
-          // 实际返回页码由新路线决定，不一定等于静态分组页码。
-          layoutRepositionTargetRef.current = page;
+          repositionToPage(page, anchorId);
           returnRouteRef.current = true;
           returnedPageIdsRef.current.clear();
         }
@@ -667,7 +616,7 @@ export function ArticleListPage(props: Props) {
       cancelled = true;
       window.cancelAnimationFrame(frame);
     };
-  }, [highlightCue, props.active, listKey, currentPage, safePages, repositionToPage, props.articles]);
+  }, [highlightCue, props.active, listKey, currentPage, safePages, repositionToPage, props.articles, articleIndices]);
 
   // Discard the old lifecycle immediately when reading or entering a new scope; data updates do not
   // restart the timer.
@@ -774,25 +723,6 @@ export function ArticleListPage(props: Props) {
     localLoadInFlightRef.current = false;
     setLoadMoreFailed(false);
   }, [listKey]);
-  useEffect(() => {
-    const previousPage = previousPageRef.current;
-    const previousLeadingArticleId = previousLeadingArticleIdRef.current;
-    previousPageRef.current = currentPage;
-    previousLeadingArticleIdRef.current = leadingArticleId;
-    if (layoutRepositionTargetRef.current === currentPage) {
-      // Responsive regrouping is not a user swipe down and must not trigger marking the previous
-      // group as read.
-      // 响应式重新分组不是用户下滑，不能误触发“上一组全部已读”。
-      layoutRepositionTargetRef.current = null;
-      return;
-    }
-    const markOnSwipe = props.swipeMarkReadMode === "both" || props.swipeMarkReadMode === props.mode;
-    if (!markOnSwipe || currentPage <= previousPage) return;
-    const previousPageIds = resolvePageArticles(previousPage, previousLeadingArticleId)
-      .map((article) => article.id)
-      .filter((articleId) => articleId !== leadingArticleId);
-    if (previousPageIds.length) props.onMarkRead(previousPageIds);
-  }, [currentPage, leadingArticleId, props.mode, props.swipeMarkReadMode, props.onMarkRead, resolvePageArticles]);
   useEffect(() => {
     // Preload only after the user has moved down at least one group and at most two groups remain
     // after the current group.
@@ -1165,37 +1095,20 @@ export function ArticleListPage(props: Props) {
             <div ref={trackRef} className="article-track">
               {props.articles.map((article) => (
                 <ArticleCard
+                  {...cardActions}
                   listNow={listNow}
                   timeSectionLabel={props.timeSectionLabels.get(article.id)}
                   key={article.id}
                   article={article}
+                  previewRead={markOnSwipe && !article.isRead && readPreview.ids.has(article.id)}
+                  suppressReadTransition={readPreview.previousIds.has(article.id) || readPreview.ids.has(article.id)}
                   active={activeArticleIds.has(article.id)}
                   shortcutNumber={!shortcutsBlocked && (articleNumbersVisible || shortcutMode === "go") && pageIsSettled ? articleShortcutNumbers.get(article.id) : undefined}
                   starShortcutNumber={!shortcutsBlocked && !articleNumbersVisible && shortcutMode === "star" && pageIsSettled ? articleShortcutNumbers.get(article.id) : undefined}
                   contextMenuActive={contextMenu.menu?.articleId === article.id}
-                  onContextMenu={(x, y) => { requestContextMenu(article.id, x, y); }}
                   highlightPhase={readingArticleId === article.id ? "reading"
                     : visibleReturnSelection?.id === article.id ? visibleReturnSelection.phase : "idle"}
-                  onHighlightEnd={() => {
-                    if (visibleReturnSelection?.id === article.id && visibleReturnSelection.phase === "releasing") {
-                      finishReturnHighlight(visibleReturnSelection.sequence);
-                    }
-                  }}
-                  suppressClick={() => suppressClickRef.current}
-                  onOpen={(mode) => {
-                    if (mode !== "reader" && article.articleUrl) {
-                      // Open during the click to retain the browser's popup permission.
-                      // 在点击回调中直接打开，保留浏览器的弹窗权限。
-                      props.onOpenExternal(article.articleUrl, { preferForeground: mode === "original-foreground" });
-                      props.onMarkRead([article.id]);
-                      return;
-                    }
-                    setReturnSelection(null);
-                    setHighlightCue(null);
-                    props.onOpenArticle(article.id);
-                  }}
-                  onToggleRead={() => props.onToggleRead(article.id)}
-                  onToggleStar={() => props.onToggleStar(article.id)}
+                  suppressClick={suppressCardClick}
                   onLayoutChange={recordArticleLayout}
                 />
               ))}

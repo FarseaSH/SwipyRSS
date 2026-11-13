@@ -1594,7 +1594,8 @@ export default function App({ platform }: { platform: AppPlatform }) {
    * 过滤已经读过的条目后，批量提交明确的已读最终状态。
    */
   const markArticlesRead = useCallback((ids: string[]) => {
-    const unreadIds = ids.filter((id) => !articles.find((article) => article.id === id)?.isRead);
+    const candidates = new Set(ids);
+    const unreadIds = articles.filter((article) => !article.isRead && candidates.has(article.id)).map((article) => article.id);
     if (unreadIds.length) void commitArticleState(unreadIds, "read", true);
   }, [articles, commitArticleState]);
 

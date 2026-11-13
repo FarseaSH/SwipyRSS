@@ -126,16 +126,6 @@ export type LoadMoreReason = "prefetch" | "manual";
 export type ArticleHeightClass = "compact" | "title-only" | "standard";
 
 /**
- * Card layout measured from the title so normal cards and adjacent previews use identical
- * typography.
- * 标题测量得到的卡片布局，用于让正常卡片与相邻预览保持同一排版。
- */
-export type ArticleCardLayout = {
-  heightClass: ArticleHeightClass;
-  titleFitsOneLine: boolean;
-};
-
-/**
  * All remote metadata needed to build the sidebar after application startup.
  * 应用启动后构造侧边栏需要的全部远端元数据。
  */

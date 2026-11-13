@@ -14,7 +14,7 @@ vm.runInNewContext(compiled, {
   exports,
   require(name) {
     if (name === "react/jsx-runtime") return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
-    if (name === "react") return { useState: (value) => [value, () => {}], useRef: (current) => ({ current }), useLayoutEffect: () => {} };
+    if (name === "react") return { memo: (component) => component, useState: (value) => [value, () => {}], useRef: (current) => ({ current }), useLayoutEffect: () => {} };
     return {};
   },
 });
@@ -28,7 +28,7 @@ test("article clicks select the reader, background or foreground intent with Shi
     article: { id: "1", title: "Article", summaryText: "Summary" },
     active: true,
     highlightPhase: "idle",
-    onOpen: (mode) => opened.push(mode),
+    onOpen: (_article, mode) => opened.push(mode),
     onToggleRead: () => { read += 1; },
     onToggleStar: () => { starred += 1; },
     suppressClick: () => suppressed,
