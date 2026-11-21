@@ -48,9 +48,9 @@ export function Sidebar({ drawerRef, open, mode, feeds, folders, selectedFolderI
   const releaseTreeRef = useRef<(() => void) | null>(null);
   const readySelectionRef = useRef<string | null>(null);
   const previousOpenRef = useRef(open);
-  const exclusiveFolderRef = useRef<string | null>(null);
 
-  // Only a changed selection (or its first arrival with async data) requests placement.
+  // Selection changes (including their first arrival with async data) request placement here.
+  // Explicit reactivation after manual expansion is handled by reselectFolder below.
   // Counts, manual expansion and reopening the drawer must preserve the user's position.
   useLayoutEffect(() => {
     const folder = selectedFeedId
@@ -66,7 +66,6 @@ export function Sidebar({ drawerRef, open, mode, feeds, folders, selectedFolderI
       lastSelectionRef.current = selectionKey;
       pendingSelectionRef.current = Boolean(folder);
       readySelectionRef.current = null;
-      if (!folder || selectedFeedId) exclusiveFolderRef.current = null;
     }
   }, [selectionKey, folders, selectedFolderId, selectedFeedId]);
 
@@ -97,9 +96,8 @@ export function Sidebar({ drawerRef, open, mode, feeds, folders, selectedFolderI
         : folders.find((candidate) => candidate.id === selectedFolderId);
       if (!folder) return;
       // Close the old group and open the new one in the same commit.
-      const exclusive = exclusiveFolderRef.current || !expandedFolderIds.has(folder.id);
-      if (!expandedFolderIds.has(folder.id) || (exclusive && expandedFolderIds.size !== 1)) {
-        setExpandedFolderIds(new Set(exclusive ? [folder.id] : [...expandedFolderIds, folder.id]));
+      if (!expandedFolderIds.has(folder.id) || expandedFolderIds.size !== 1) {
+        setExpandedFolderIds(new Set([folder.id]));
         return;
       }
       // Pause real height transitions, sample their final layout once, then drive
@@ -126,14 +124,13 @@ export function Sidebar({ drawerRef, open, mode, feeds, folders, selectedFolderI
       const innerEnd = viewport && activeFeed
         ? secondRowScrollTop(activeFeed.getBoundingClientRect().top - viewport.getBoundingClientRect().top + innerStart, activeFeed.offsetHeight, viewport.scrollHeight, viewport.clientHeight)
         : innerStart;
-      // Feed selection keeps its existing second-row placement in both scroll areas.
+      // Keep the group at the same position for folder and Feed selections.
+      // Only the selected Feed inside its own viewport uses second-row placement.
       const rowRect = row.getBoundingClientRect();
       const itemTop = rowRect.top - area.getBoundingClientRect().top + outerStart;
       const previousGroup = group.previousElementSibling;
       const rowGap = previousGroup ? Math.max(0, group.getBoundingClientRect().top - previousGroup.getBoundingClientRect().bottom) : 0;
-      const outerEnd = selectedFeedId
-        ? secondRowScrollTop(itemTop, row.offsetHeight + 4, area.scrollHeight, area.clientHeight)
-        : folderScrollTop(itemTop, rowRect.height, area.scrollHeight, area.clientHeight, rowGap);
+      const outerEnd = folderScrollTop(itemTop, rowRect.height, area.scrollHeight, area.clientHeight, rowGap);
       for (const { animation, start } of motions) animation.currentTime = start;
       area.scrollTop = outerStart;
       const started = performance.now();
@@ -153,7 +150,6 @@ export function Sidebar({ drawerRef, open, mode, feeds, folders, selectedFolderI
           for (const { animation } of motions) animation.finish();
           releaseTreeRef.current = null;
           pendingSelectionRef.current = false;
-          exclusiveFolderRef.current = null;
         }
       };
       place();
@@ -183,7 +179,6 @@ export function Sidebar({ drawerRef, open, mode, feeds, folders, selectedFolderI
       interactionRef.current += 1;
       cancelAnimationFrame(positioningFrameRef.current);
       pendingSelectionRef.current = false;
-      exclusiveFolderRef.current = null;
     };
     area?.addEventListener("wheel", cancel, { passive: true });
     area?.addEventListener("touchmove", cancel, { passive: true });
@@ -201,12 +196,25 @@ export function Sidebar({ drawerRef, open, mode, feeds, folders, selectedFolderI
   const openSettings = () => { onOpenSettings(); onClose(); };
   const select = (next: ArticleMode) => { onSelectMode(next); onClose(); };
   const selectStarred = () => { onSelectStarred(); onClose(); };
+  const reselectFolder = (folderId: string | undefined) => {
+    if (!folderId || (expandedFolderIds.size === 1 && expandedFolderIds.has(folderId))) return;
+    // A repeated selection still closes groups opened manually since the last visit.
+    // Otherwise leave its current scroll position or in-flight placement alone.
+    pendingSelectionRef.current = true;
+    readySelectionRef.current = null;
+    setExpandedFolderIds(new Set([folderId]));
+  };
   const selectFolder = (folderId: string) => {
-    if (selectionKey !== `folder:${folderId}`) exclusiveFolderRef.current = folderId;
+    if (selectionKey === `folder:${folderId}`) reselectFolder(folderId);
     onSelectFolder(folderId);
     onClose();
   };
   const selectFeed = (feedId: string) => {
+    if (selectionKey === `feed:${feedId}`) {
+      const folder = folders.find((candidate) => candidate.id === selectedFolderId && candidate.feedIds.includes(feedId))
+        ?? folders.find((candidate) => candidate.feedIds.includes(feedId));
+      reselectFolder(folder?.id);
+    }
     onSelectFeed(feedId);
     onClose();
   };

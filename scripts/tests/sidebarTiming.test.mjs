@@ -8,7 +8,7 @@ import ts from "typescript";
 // relying on elapsed timers or a browser's background-tab rendering policy.
 const source = readFileSync(new URL("../../src/features/subscriptions/components/Sidebar.tsx", import.meta.url), "utf8");
 function setup(mobile = true, folderTop = 0) {
-  let hooks = [], cursor = 0, effects = [], dirty = false, frames = new Map(), nextFrame = 0;
+  let hooks = [], cursor = 0, effects = [], dirty = false, frames = new Map(), nextFrame = 0, tree;
   let finishClosing;
   let now = 0;
   let treeAnimations = [];
@@ -37,19 +37,33 @@ function setup(mobile = true, folderTop = 0) {
     window: { matchMedia: query => ({ matches: query.includes("min-width") ? !mobile : false }) },
     performance: { now: () => now }, requestAnimationFrame: callback => { frames.set(++nextFrame, callback); return nextFrame; }, cancelAnimationFrame: id => frames.delete(id), Element: TreeElement,
   });
-  const props = { drawerRef: { current: drawer }, open: true, mode: "all", feeds: [], folders: [{ id: "folder", name: "Folder", feedIds: ["feed7"] }], selectedFolderId: null, selectedFeedId: null, starredSelected: false, settingsActive: false, feedUnreadCounts: {}, onClose() {} };
+  const props = { drawerRef: { current: drawer }, open: true, mode: "all", feeds: [], folders: [{ id: "folder", name: "Folder", feedIds: ["feed7"] }], selectedFolderId: null, selectedFeedId: null, starredSelected: false, settingsActive: false, feedUnreadCounts: {}, onClose() {},
+    onSelectFolder: id => render({ selectedFolderId: id, selectedFeedId: null }),
+    onSelectFeed: id => render({ selectedFolderId: props.folders.find(folder => folder.feedIds.includes(id))?.id, selectedFeedId: id }),
+  };
   function render(changes = {}) {
     Object.assign(props, changes);
     do {
       dirty = false; cursor = 0; effects = [];
-      exports.Sidebar(props);
+      tree = exports.Sidebar(props);
       // scrollAreaRef is the second hook, after expandedFolderIds.
       hooks[1].current = area;
       for (const effect of effects) effect();
     } while (dirty);
   }
+  function elements(node) {
+    if (!node?.props) return [];
+    return [node, ...[node.props.children].flat(Infinity).flatMap(elements)];
+  }
+  function groupElements(folderId) {
+    return elements(elements(tree).find(node => node.props["data-folder-id"] === folderId));
+  }
   render();
   return { render, viewport, area, finishClosing,
+    expanded: () => Array.from(hooks[0].value),
+    toggleFolder(id) { groupElements(id).find(node => node.props["aria-expanded"] !== undefined).props.onClick(); render(); },
+    clickFolder(id) { groupElements(id).find(node => node.props.className?.includes("sidebar-folder-link")).props.onClick(); render(); },
+    clickFeed(id = "feed7") { groupElements(props.folders.find(folder => folder.feedIds.includes(id)).id).find(node => node.props.onSelectFeed).props.onSelectFeed(id); render(); },
     collapse() { hooks[0].value = new Set(); render(); },
     advance(time) { now += time; const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback()); },
     interrupt() { listeners.get("wheel")?.(); },
@@ -177,13 +191,55 @@ test("manual input stops scrolling and releases the height transition from its c
 });
 
 
-test("folder selection changes only the outer offset; Feed selection retains second-row placement", () => {
+test("folder and Feed selection share group placement while the Feed keeps its inner second row", () => {
   const app = setup(false, 120);
   app.render({ selectedFolderId: "folder" });
   app.advance(1000);
   assert.equal(app.area.scrollTop, 57);
   app.select();
   app.advance(1000);
-  assert.equal(app.area.scrollTop, 80);
+  assert.equal(app.area.scrollTop, 57);
   assert.equal(app.viewport.scrollTop, 180);
 });
+
+const folders = [
+  { id: "folder", name: "Folder", feedIds: ["feed7"] },
+  { id: "other", name: "Other", feedIds: [] },
+];
+
+for (const kind of ["Folder", "Feed"]) {
+  test(`selecting an already expanded ${kind} group closes all other groups`, () => {
+    const app = setup(false, 120);
+    app.render({ folders });
+    app.toggleFolder("other");
+    assert.deepEqual(app.expanded(), ["folder", "other"]);
+    app[`click${kind}`](kind === "Folder" ? "folder" : "feed7");
+    app.advance(1000);
+    assert.deepEqual(app.expanded(), ["folder"]);
+    assert.equal(app.area.scrollTop, 57);
+    if (kind === "Feed") assert.equal(app.viewport.scrollTop, 180);
+  });
+
+  test(`reselecting the current ${kind} closes manually opened groups without count updates doing so`, () => {
+    const app = setup(false, 120);
+    app.render({ folders });
+    const click = () => app[`click${kind}`](kind === "Folder" ? "folder" : "feed7");
+    click();
+    app.advance(1000);
+    app.toggleFolder("other");
+    app.area.scrollTop = 31;
+    app.render({ feedUnreadCounts: { feed7: 8 } });
+    app.advance(1000);
+    assert.deepEqual(app.expanded(), ["folder", "other"]);
+    assert.equal(app.area.scrollTop, 31);
+    click();
+    app.advance(1000);
+    assert.deepEqual(app.expanded(), ["folder"]);
+    assert.equal(app.area.scrollTop, 57);
+    // Repeated activation with no other open groups preserves manual position.
+    app.area.scrollTop = 42;
+    click();
+    app.advance(1000);
+    assert.equal(app.area.scrollTop, 42);
+  });
+}
