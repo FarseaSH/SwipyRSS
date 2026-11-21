@@ -81,7 +81,7 @@ test("article opening retains the user gesture and isolates the new tab", async 
     const pending = platform.externalArticles.open(url);
     assert.equal(opened.length, count + 1);
     assert.deepEqual(opened.at(-1), [url, "_blank", "noopener,noreferrer"]);
-    await pending;
+    assert.equal(await pending, "requested");
   }
 });
 
@@ -103,18 +103,20 @@ test("Web initialization delegates Service Worker registration to its host integ
 test("foreground opening detaches the opener and suppresses referrer before navigation", async () => {
   const { platform, browser } = createWebPlatform();
   const events = [];
+  const link = { click() { events.push(this.href); }, remove() { events.push("remove"); } };
   const tab = {
     set opener(value) { assert.equal(value, null); events.push("detach"); },
     document: {
-      createElement(tag) { assert.equal(tag, "meta"); return {}; },
-      head: { appendChild(meta) {
-        assert.equal(meta.name, "referrer");
-        assert.equal(meta.content, "no-referrer");
+      createElement(tag) { assert.equal(tag, "a"); return link; },
+      body: { appendChild(anchor) {
+        assert.equal(anchor.href, "https://example.com/article");
+        assert.equal(anchor.target, "_self");
+        assert.equal(anchor.rel, "noreferrer");
+        assert.equal(anchor.referrerPolicy, "no-referrer");
         events.push("referrer");
       } },
     },
     focus() { events.push("focus"); },
-    location: { replace(url) { events.push(url); } },
     close() { events.push("close"); },
   };
   browser.open = (...args) => {
@@ -124,14 +126,14 @@ test("foreground opening detaches the opener and suppresses referrer before navi
   };
   const pending = platform.externalArticles.open("https://example.com/article", { preferForeground: true });
   // Opening, isolation and navigation must all happen before yielding the click.
-  assert.deepEqual(events, ["open", "detach", "referrer", "focus", "https://example.com/article"]);
-  await pending;
+  assert.deepEqual(events, ["open", "detach", "referrer", "focus", "https://example.com/article", "remove"]);
+  assert.equal(await pending, "opened");
   events.length = 0;
   tab.focus = () => { throw new Error("Focus denied"); };
   await platform.externalArticles.open("https://example.com/article", { preferForeground: true });
-  assert.deepEqual(events, ["open", "detach", "referrer", "https://example.com/article"]);
+  assert.deepEqual(events, ["open", "detach", "referrer", "https://example.com/article", "remove"]);
   events.length = 0;
-  tab.document.head.appendChild = () => { throw new Error("Policy failed"); };
+  tab.document.body.appendChild = () => { throw new Error("Policy failed"); };
   await assert.rejects(platform.externalArticles.open("https://example.com/article", { preferForeground: true }));
   assert.deepEqual(events, ["open", "detach", "close"]);
 });
@@ -140,10 +142,16 @@ test("blocked foreground popups and invalid URLs do not trigger unsafe fallbacks
   const { platform, browser } = createWebPlatform();
   let calls = 0;
   browser.open = () => { calls += 1; return null; };
-  await platform.externalArticles.open("https://example.com", { preferForeground: true });
+  assert.equal(await platform.externalArticles.open("https://example.com", { preferForeground: true }), "blocked");
   assert.equal(calls, 1);
   for (const url of ["javascript:alert(1)", "invalid", "data:text/html,test"]) {
     await assert.rejects(platform.externalArticles.open(url, { preferForeground: true }));
   }
   assert.equal(calls, 1);
+});
+
+test("a null result with noopener does not falsely report a blocked background opening", async () => {
+  const { platform, browser } = createWebPlatform();
+  browser.open = () => null;
+  assert.equal(await platform.externalArticles.open("https://example.com"), "requested");
 });

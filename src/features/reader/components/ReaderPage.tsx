@@ -2,11 +2,13 @@ import { useArticleTime } from "@/lib/time/ArticleTimeProvider";
 import { formatArticleTime } from "@/lib/time/articleTime";
 import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronUp, Rss, Share2, Star, UserRound } from "lucide-react";
 import DOMPurify, { type Config as DOMPurifyConfig } from "dompurify";
-import { useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { useSideToolbarDismiss } from "@/components/useSideToolbarDismiss";
 import { ToolbarAnchor } from "@/components/ToolbarAnchor";
 import { FeedIcon } from "@/components/FeedIcon";
 import { ReadStateIcon } from "@/components/ReadStateIcon";
+import type { ExternalArticleOpenOptions, ExternalArticleOpenResult } from "@/platform/Platform";
+import { OriginalArticleDialog } from "./OriginalArticleDialog";
 import type { Article, ToolbarPosition } from "@/types";
 import { isInteractiveReaderTarget, useReaderInteraction } from "../hooks/useReaderInteraction";
 
@@ -23,7 +25,7 @@ type Props = {
   onNext?: () => void;
   onToggleRead: () => void;
   onToggleStar: () => void;
-  onOpenExternal: (url: string) => void;
+  onOpenExternal: (url: string, options?: ExternalArticleOpenOptions) => Promise<ExternalArticleOpenResult | void>;
   onToast: (message: string) => void;
 };
 
@@ -51,6 +53,32 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
   const contentRef = useRef<HTMLDivElement>(null);
   const continuityMarkerRef = useRef<HTMLDivElement>(null);
   const positionMarkerRef = useRef<HTMLDivElement>(null);
+  const [originalConfirmation, setOriginalConfirmation] = useState(false);
+  const originalRequestRef = useRef(0);
+  const openingOriginalRef = useRef(false);
+  const originalArticleUrl = useMemo(
+    () => normalizeExternalHttpUrl(article.articleUrl),
+    [article.articleUrl],
+  );
+  useLayoutEffect(() => {
+    originalRequestRef.current += 1;
+    openingOriginalRef.current = false;
+    setOriginalConfirmation(false);
+    return () => { originalRequestRef.current += 1; };
+  }, [article.id, originalArticleUrl, resetKey, open, obscured]);
+  const openOriginalArticle = useCallback(() => {
+    if (!originalArticleUrl || !open || obscured || originalConfirmation || openingOriginalRef.current) return;
+    const request = ++originalRequestRef.current;
+    openingOriginalRef.current = true;
+    // Call synchronously in the release event. Only the result is handled asynchronously.
+    void onOpenExternal(originalArticleUrl, { preferForeground: true }).then((result) => {
+      if (request === originalRequestRef.current && result === "blocked") setOriginalConfirmation(true);
+    }).catch(() => {
+      if (request === originalRequestRef.current) onToast("暂时无法打开原文，请重试。");
+    }).finally(() => {
+      if (request === originalRequestRef.current) openingOriginalRef.current = false;
+    });
+  }, [onOpenExternal, onToast, originalArticleUrl, open, obscured, originalConfirmation]);
   const { toolbarDimmed, wakeToolbar, resetToolbar, collapseToolbar } = useReaderInteraction(
     viewportRef,
     continuityMarkerRef,
@@ -58,17 +86,14 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
     panelRef,
     onSwipeBack,
     onKeyboardBack,
-    open && !obscured,
+    open && !obscured && !originalConfirmation,
     toolbarPosition !== "bottom",
+    originalArticleUrl ? openOriginalArticle : undefined,
   );
   useSideToolbarDismiss(toolbarRef, open && !obscured && toolbarPosition !== "bottom" && !toolbarDimmed, collapseToolbar);
   const sanitizedContent = useMemo(
     () => sanitizeArticleHtml(article.contentHtml, article.articleUrl),
     [article.articleUrl, article.contentHtml],
-  );
-  const originalArticleUrl = useMemo(
-    () => normalizeExternalHttpUrl(article.articleUrl),
-    [article.articleUrl],
   );
 
   useLayoutEffect(() => {
@@ -189,7 +214,7 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
    * 文章级快捷键复用按钮回调，工具栏休眠时也立即执行。
    */
   const handleArticleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (!open || obscured || event.defaultPrevented || event.nativeEvent.isComposing || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!open || obscured || originalConfirmation || event.defaultPrevented || event.nativeEvent.isComposing || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
     if (isInteractiveReaderTarget(event.target)) return;
     const key = event.key.toLowerCase();
     if (key !== "[" && key !== "]" && key !== "enter" && key !== "s") return;
@@ -232,7 +257,7 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
         <button className="reader-article-nav-button" onClick={onNext} disabled={!onNext} aria-label={onNext ? "下一篇文章" : "没有下一篇文章"}><ChevronDown size={20}/></button>
       </div>
 
-      <div ref={viewportRef} className="reader-viewport" tabIndex={-1} aria-label="文章正文，可双击定位或使用方向键翻屏，[ 和 ] 切换文章，回车打开原文，S 切换收藏">
+      <div ref={viewportRef} className="reader-viewport" tabIndex={-1} aria-label="文章正文，可双击定位或使用方向键翻屏，[ 和 ] 切换文章，回车或触屏左滑打开原文，S 切换收藏">
         <article ref={documentRef} className="reader-document" lang={article.language}>
           <div ref={continuityMarkerRef} className="continuity-marker" aria-hidden="true"/>
           <div ref={positionMarkerRef} className="position-marker" aria-hidden="true"/>
@@ -279,6 +304,12 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
           </button>
         </div>
       </ToolbarAnchor>
+      {originalConfirmation && originalArticleUrl && open && !obscured ? <OriginalArticleDialog
+        url={originalArticleUrl}
+        title={article.title}
+        onOpen={() => onOpenExternal(originalArticleUrl, { preferForeground: true })}
+        onClose={() => setOriginalConfirmation(false)}
+      /> : null}
     </section>
   );
 }

@@ -23,6 +23,22 @@ export function isInteractiveReaderTarget(target: EventTarget | null): boolean {
   ));
 }
 
+// Links remain swipeable; actual controls and editors retain their own interaction.
+function isReaderGestureControl(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest(
+    "button, input, textarea, select, option, [contenteditable]:not([contenteditable='false']), [role='button']",
+  ));
+}
+
+function findHorizontalScrollTarget(target: EventTarget | null, viewport: HTMLElement): HTMLElement | null {
+  for (let element = target instanceof Element ? target : null;
+    element && element !== viewport && viewport.contains(element); element = element.parentElement) {
+    if (element instanceof HTMLElement && element.scrollWidth > element.clientWidth + 1
+      && /^(auto|scroll|overlay)$/.test(window.getComputedStyle(element).overflowX)) return element;
+  }
+  return null;
+}
+
 /**
  * Clear the word selection created by a double-click only after confirming a positioning gesture;
  * preserve long-press text selection.
@@ -34,7 +50,7 @@ function clearTransientTextSelection(): void {
 
 /**
  * Coordinate native vertical content scrolling, keyboard paging, double-click positioning, and
- * swipe-right return. Leave vertical wheel, trackpad, and touch scrolling to the WebView; handle
+ * swipe-right return and touch-only swipe-left opening. Leave vertical wheel, trackpad, and touch scrolling to the WebView; handle
  * only explicit keyboard paging, desktop/mobile double taps, and horizontal touch or trackpad
  * return gestures.
  *
@@ -52,12 +68,15 @@ export function useReaderInteraction(
   onKeyboardBack?: () => void,
   keyboardEnabled = true,
   sideToolbar = false,
+  onSwipeLeft?: () => void,
 ) {
   const [toolbarDimmed, setToolbarDimmed] = useState(sideToolbar);
   const animationRef = useRef<number | null>(null);
   const continuityMarkerTimerRef = useRef<number | null>(null);
   const positionMarkerTimerRef = useRef<number | null>(null);
   const assistDelayTimerRef = useRef<number | null>(null);
+  // Keep suppression across effect re-registration when returning to the list.
+  const suppressSwipeClickUntilRef = useRef(0);
 
   const setDimmed = useCallback((value: boolean) => {
     setToolbarDimmed(value);
@@ -117,7 +136,7 @@ export function useReaderInteraction(
     const viewport = viewportRef.current;
     if (!viewport) return;
 
-    // Touch pointers handle only horizontal return and mobile double taps; the WebView handles
+    // Touch pointers handle horizontal navigation and mobile double taps; the WebView handles
     // vertical movement natively.
     // 触摸指针只负责横向返回和移动端双击识别；纵向移动由 WebView 原生处理。
     let pointerId: number | null = null;
@@ -127,9 +146,20 @@ export function useReaderInteraction(
     let pointerLastX = 0;
     let pointerLastTime = 0;
     let horizontalVelocity = 0;
-    let pointerAxis: "horizontal" | "code" | "native" | null = null;
-    let pointerCodeBlock: HTMLElement | null = null;
-    let pointerCodeBlockStartScrollLeft = 0;
+    let pointerAxis: "horizontal" | "external" | "scroll" | "native" | null = null;
+    let externalSwipeEligible = false;
+    let pointerScrollTarget: HTMLElement | null = null;
+    let pointerStartScrollLeft = 0;
+    let nativeTouchSequence = false;
+    let originalTouch: {
+      id: number;
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastTime: number;
+      velocity: number;
+      axis: "external" | "native" | null;
+    } | null = null;
     let touchTapEligible = false;
     let lastTouchTapTime = 0;
     let lastTouchTapX = 0;
@@ -350,15 +380,88 @@ export function useReaderInteraction(
 
     // Part 3: native mobile vertical scrolling, double-tap positioning, and horizontal return.
     // 第三部分：移动端原生纵向滚动、双击定位和横向返回。
+    // Require actual travel even for a flick; a paused or reversed swipe must not open a tab.
+    // 快滑仍需足够位移；停顿或反向回拖后不能误开原文。
+    const acceptsExternalSwipe = (distance: number, velocity: number, lastMoveTime: number, now: number) => distance >= 84
+      || (distance >= 32 && velocity < -0.55 && now - lastMoveTime < 100);
+
+    // Real touch sequences open from touchend. In Safari this also lets a non-passive touchmove
+    // claim a horizontal gesture before native scrolling cancels its pointer event stream.
+    // 触屏原文手势使用 touchend 打开；横向锁定后阻止默认触摸行为，纵向仍交给原生滚动。
+    const onTouchStart = (event: TouchEvent) => {
+      nativeTouchSequence = true;
+      originalTouch = null;
+      if (event.touches.length !== 1 || !onSwipeLeft || !keyboardEnabled || horizontalSettling
+        || isReaderGestureControl(event.target) || findHorizontalScrollTarget(event.target, viewport)
+        || !(window.getSelection()?.isCollapsed ?? true)) {
+        return;
+      }
+      const touch = event.touches[0];
+      originalTouch = { id: touch.identifier, startX: touch.clientX, startY: touch.clientY,
+        lastX: touch.clientX, lastTime: performance.now(), velocity: 0, axis: null };
+    };
+
+    const onTouchMove = (event: TouchEvent) => {
+      const gesture = originalTouch;
+      if (!gesture) return;
+      if (event.touches.length !== 1 || !(window.getSelection()?.isCollapsed ?? true)) {
+        originalTouch = null;
+        return;
+      }
+      const touch = Array.from(event.touches).find((item) => item.identifier === gesture.id);
+      if (!touch) { originalTouch = null; return; }
+      const dx = touch.clientX - gesture.startX;
+      const dy = touch.clientY - gesture.startY;
+      if (!gesture.axis) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < POINTER_AXIS_SLOP) return;
+        if (dx < 0 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+          if (Math.abs(dx) < 8) return;
+          gesture.axis = "external";
+        } else gesture.axis = "native";
+      }
+      if (gesture.axis !== "external") return;
+      if (!event.cancelable) { originalTouch = null; return; }
+      event.preventDefault();
+      const now = performance.now();
+      gesture.velocity = (touch.clientX - gesture.lastX) / Math.max(1, now - gesture.lastTime);
+      gesture.lastX = touch.clientX;
+      gesture.lastTime = now;
+      suppressSwipeClickUntilRef.current = now + 700;
+    };
+
+    const onTouchEnd = (event: TouchEvent) => {
+      const gesture = originalTouch;
+      originalTouch = null;
+      if (!gesture || gesture.axis !== "external") return;
+      const now = performance.now();
+      suppressSwipeClickUntilRef.current = now + 700;
+      const touch = Array.from(event.changedTouches).find((item) => item.identifier === gesture.id);
+      if (event.type !== "touchend" || event.touches.length !== 0 || !touch
+        || !(window.getSelection()?.isCollapsed ?? true)
+        || !acceptsExternalSwipe(gesture.startX - touch.clientX, gesture.velocity, gesture.lastTime, now)) return;
+      // Keep this synchronous within the native touchend user gesture (no timer or await).
+      onSwipeLeft?.();
+    };
+
     const resetPointer = () => {
       pointerId = null;
       pointerAxis = null;
-      pointerCodeBlock = null;
+      pointerScrollTarget = null;
       touchTapEligible = false;
+      externalSwipeEligible = false;
     };
 
     const onPointerDown = (event: PointerEvent) => {
-      if ((event.pointerType !== "touch" && event.pointerType !== "pen") || pointerId !== null) return;
+      suppressSwipeClickUntilRef.current = 0;
+      if (event.pointerType !== "touch" && event.pointerType !== "pen") return;
+      if (event.pointerType === "touch" && event.isPrimary) nativeTouchSequence = false;
+      if (pointerId !== null || !event.isPrimary) {
+        if (pointerAxis === "horizontal") settlePanelSwipe(false);
+        resetPointer();
+        return;
+      }
+      if (!keyboardEnabled || horizontalSettling || isReaderGestureControl(event.target)
+        || !(window.getSelection()?.isCollapsed ?? true)) return;
       pointerId = event.pointerId;
       pointerStartX = pointerLastX = event.clientX;
       pointerStartY = event.clientY;
@@ -366,27 +469,32 @@ export function useReaderInteraction(
       pointerLastTime = performance.now();
       horizontalVelocity = 0;
       pointerAxis = null;
-      const codeBlock = event.target instanceof Element
-        ? event.target.closest<HTMLElement>("[data-reader-horizontal-scroll]")
-        : null;
-      pointerCodeBlock = codeBlock && codeBlock.scrollWidth > codeBlock.clientWidth
-        ? codeBlock
-        : null;
-      pointerCodeBlockStartScrollLeft = pointerCodeBlock?.scrollLeft ?? 0;
+      pointerScrollTarget = findHorizontalScrollTarget(event.target, viewport);
+      pointerStartScrollLeft = pointerScrollTarget?.scrollLeft ?? 0;
       touchTapEligible = event.pointerType === "touch" && !isInteractiveReaderTarget(event.target);
+      externalSwipeEligible = event.pointerType === "touch" && Boolean(onSwipeLeft);
       cancelProgrammaticScroll();
     };
 
     const onPointerMove = (event: PointerEvent) => {
       if (event.pointerId !== pointerId) return;
+      if (!(window.getSelection()?.isCollapsed ?? true)) {
+        if (pointerAxis === "horizontal") settlePanelSwipe(false);
+        resetPointer();
+        return;
+      }
       const dx = event.clientX - pointerStartX;
       const dy = event.clientY - pointerStartY;
       if (Math.max(Math.abs(dx), Math.abs(dy)) >= POINTER_AXIS_SLOP) touchTapEligible = false;
 
       if (!pointerAxis) {
         if (Math.max(Math.abs(dx), Math.abs(dy)) < POINTER_AXIS_SLOP) return;
-        if (pointerCodeBlock && Math.abs(dx) > Math.abs(dy)) {
-          pointerAxis = "code";
+        if (pointerScrollTarget && Math.abs(dx) > Math.abs(dy)) {
+          pointerAxis = "scroll";
+          viewport.setPointerCapture(event.pointerId);
+        } else if (dx < 0 && externalSwipeEligible && Math.abs(dx) > Math.abs(dy) * 1.25) {
+          if (Math.abs(dx) < 8) return;
+          pointerAxis = "external";
           viewport.setPointerCapture(event.pointerId);
         } else if (dx > 0 && Math.abs(dx) > Math.abs(dy)) {
           pointerAxis = "horizontal";
@@ -399,18 +507,22 @@ export function useReaderInteraction(
           return;
         }
       }
-      if (pointerAxis === "code" && pointerCodeBlock) {
+      if (pointerAxis === "scroll" && pointerScrollTarget) {
         event.preventDefault();
-        pointerCodeBlock.scrollLeft = pointerCodeBlockStartScrollLeft - dx;
+        suppressSwipeClickUntilRef.current = performance.now() + 700;
+        // Lock ownership for the entire gesture, including at either scroll boundary.
+        pointerScrollTarget.scrollLeft = pointerStartScrollLeft - dx;
         return;
       }
-      if (pointerAxis !== "horizontal") return;
+      if (pointerAxis !== "horizontal" && pointerAxis !== "external") return;
 
       event.preventDefault();
       const now = performance.now();
+      suppressSwipeClickUntilRef.current = now + 700;
       horizontalVelocity = (event.clientX - pointerLastX) / Math.max(1, now - pointerLastTime);
       pointerLastX = event.clientX;
       pointerLastTime = now;
+      if (pointerAxis === "external") return;
       const panel = panelRef.current;
       if (panel) {
         const offset = Math.max(0, Math.min(viewport.clientWidth, dx));
@@ -423,9 +535,25 @@ export function useReaderInteraction(
       if (event.pointerId !== pointerId) return;
       const now = performance.now();
       const dx = event.clientX - pointerStartX;
+      if (pointerAxis === "horizontal" || pointerAxis === "external" || pointerAxis === "scroll") {
+        suppressSwipeClickUntilRef.current = now + 700;
+      }
+
+      if (pointerAxis === "external") {
+        const accepted = event.type === "pointerup" && acceptsExternalSwipe(-dx, horizontalVelocity, pointerLastTime, now)
+          && (window.getSelection()?.isCollapsed ?? true);
+        event.preventDefault();
+        lastTouchTapTime = 0;
+        resetPointer();
+        // A real touch sequence is completed by touchend, avoiding duplicate opens.
+        // Pointer-only hosts retain the synchronous pointerup path.
+        if (accepted && !nativeTouchSequence) onSwipeLeft?.();
+        return;
+      }
 
       if (pointerAxis === "horizontal") {
-        const accepted = event.type === "pointerup" && (dx > 84 || horizontalVelocity > 0.55);
+        const accepted = event.type === "pointerup" && (dx > 84 || horizontalVelocity > 0.55)
+          && (window.getSelection()?.isCollapsed ?? true);
         settlePanelSwipe(accepted);
         resetPointer();
         return;
@@ -457,6 +585,21 @@ export function useReaderInteraction(
       resetPointer();
     };
 
+    const onLostPointerCapture = (event: PointerEvent) => {
+      // A descendant loses implicit capture when we transfer it to the viewport.
+      // That bubbled event is not cancellation of the viewport's gesture.
+      if (event.target !== viewport || viewport.hasPointerCapture(event.pointerId)) return;
+      onPointerEnd(event);
+    };
+
+    const onClickCapture = (event: MouseEvent) => {
+      if (performance.now() >= suppressSwipeClickUntilRef.current) return;
+      if (event.detail === 0 && (event as PointerEvent).pointerType !== "touch") return;
+      suppressSwipeClickUntilRef.current = 0;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+
     /**
      * Use native dblclick on desktop and deduplicate synthetic touch events by timestamp.
      * 桌面端使用原生 dblclick；触屏合成事件由时间戳去重。
@@ -481,10 +624,7 @@ export function useReaderInteraction(
         return;
       }
 
-      const codeBlock = event.target instanceof Element
-        ? event.target.closest<HTMLElement>("[data-reader-horizontal-scroll]")
-        : null;
-      if (codeBlock && codeBlock.scrollWidth > codeBlock.clientWidth) {
+      if (findHorizontalScrollTarget(event.target, viewport)) {
         cancelProgrammaticScroll();
         return;
       }
@@ -550,6 +690,12 @@ export function useReaderInteraction(
     viewport.addEventListener("pointermove", onPointerMove, { passive: false });
     viewport.addEventListener("pointerup", onPointerEnd, { passive: false });
     viewport.addEventListener("pointercancel", onPointerEnd);
+    viewport.addEventListener("touchstart", onTouchStart, { passive: true });
+    viewport.addEventListener("touchmove", onTouchMove, { passive: false });
+    viewport.addEventListener("touchend", onTouchEnd);
+    viewport.addEventListener("touchcancel", onTouchEnd);
+    viewport.addEventListener("lostpointercapture", onLostPointerCapture);
+    viewport.addEventListener("click", onClickCapture, true);
     viewport.addEventListener("dblclick", onDoubleClick);
     viewport.addEventListener("wheel", onWheel, { passive: false });
     viewport.addEventListener("keydown", onKeyDown);
@@ -568,12 +714,18 @@ export function useReaderInteraction(
       viewport.removeEventListener("pointermove", onPointerMove);
       viewport.removeEventListener("pointerup", onPointerEnd);
       viewport.removeEventListener("pointercancel", onPointerEnd);
+      viewport.removeEventListener("touchstart", onTouchStart);
+      viewport.removeEventListener("touchmove", onTouchMove);
+      viewport.removeEventListener("touchend", onTouchEnd);
+      viewport.removeEventListener("touchcancel", onTouchEnd);
+      viewport.removeEventListener("lostpointercapture", onLostPointerCapture);
+      viewport.removeEventListener("click", onClickCapture, true);
       viewport.removeEventListener("dblclick", onDoubleClick);
       viewport.removeEventListener("wheel", onWheel);
       viewport.removeEventListener("keydown", onKeyDown);
       viewport.removeEventListener("scroll", onScroll);
     };
-  }, [continuityMarkerRef, hideContinuityMarker, hidePositionMarker, keyboardEnabled, sideToolbar, onKeyboardBack, onSwipeRight, panelRef, positionMarkerRef, setDimmed, stopAnimation, viewportRef]);
+  }, [continuityMarkerRef, hideContinuityMarker, hidePositionMarker, keyboardEnabled, sideToolbar, onKeyboardBack, onSwipeRight, onSwipeLeft, panelRef, positionMarkerRef, setDimmed, stopAnimation, viewportRef]);
 
   const resetToolbar = useCallback(() => {
     wakeToolbar();
