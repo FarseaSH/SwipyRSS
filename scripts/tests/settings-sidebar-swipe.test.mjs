@@ -40,7 +40,10 @@ function setup({ page = "settings", desktop = false, sidebarOpen = false } = {})
   exports.useSidebarSwipe({ current: main }, { current: drawer }, { current: backdrop }, true, sidebarOpen, 0,
     () => opened++, () => closed++, page === "list", () => restored++, page);
   const send = (type, x, y = 200, extra = {}) => { now += 100; return main.emit(type, { clientX: x, clientY: y, ...extra }); };
-  return { main, drawer, backdrop, win, send, control: (kind = "input") => { const target = new Target(); target.control = kind; return target; },
+  const touch = (type, points, extra = {}) => main.emit(type, {
+    cancelable: true, touches: points.map(([clientX, clientY]) => ({ clientX, clientY })), ...extra,
+  });
+  return { main, drawer, backdrop, win, send, touch, control: (kind = "input") => { const target = new Target(); target.control = kind; return target; },
     modal: value => { modal = value; }, counts: () => ({ opened, closed, restored }),
     cleanup: () => cleanups.reverse().forEach(fn => fn()) };
 }
@@ -150,4 +153,69 @@ test("a second finger or a modal opened mid-gesture cancels settings navigation"
     assert.equal(app.counts().opened, 0);
     assert.equal(app.main.captured.size, 0); app.cleanup();
   }
+});
+
+test("settings blocks native horizontal touch movement while pointer release opens the drawer once", () => {
+  const app = setup();
+  app.send("pointerdown", 100);
+  app.touch("touchstart", [[100, 200]]);
+  assert.notEqual(app.touch("touchmove", [[105, 200]]).prevented, true, "small movement remains undecided");
+  app.send("pointermove", 210);
+  assert.equal(app.touch("touchmove", [[210, 200]]).prevented, true);
+  assert.equal(app.counts().opened, 0);
+  app.send("pointerup", 210);
+  app.touch("touchend", []);
+  assert.equal(app.counts().opened, 1);
+  app.cleanup();
+});
+
+test("settings reserves leftward touches and wheel tails without opening the sidebar", () => {
+  const app = setup();
+  app.send("pointerdown", 100);
+  app.touch("touchstart", [[100, 200]]);
+  app.send("pointermove", 0);
+  assert.equal(app.touch("touchmove", [[0, 200]]).prevented, true);
+  app.send("pointerup", 0);
+  app.touch("touchend", []);
+  for (const deltaX of [100, 0.5, -0.5]) {
+    assert.equal(app.main.emit("wheel", { deltaX, deltaY: 0 }).prevented, true);
+  }
+  assert.equal(app.counts().opened, 0);
+  app.cleanup();
+});
+
+test("settings preserves native vertical scrolling, text editing and pinch gestures", () => {
+  const app = setup();
+  app.touch("touchstart", [[100, 200]]);
+  assert.notEqual(app.touch("touchmove", [[100, 250]]).prevented, true);
+  assert.notEqual(app.touch("touchmove", [[210, 250]]).prevented, true, "vertical direction stays native");
+  assert.notEqual(app.main.emit("wheel", { deltaX: 0, deltaY: 100 }).prevented, true);
+  for (const kind of ["input", "textarea", "select", '[role="slider"]', "[data-native-horizontal-scroll]"]) {
+    const target = app.control(kind);
+    app.touch("touchstart", [[100, 200]], { target });
+    assert.notEqual(app.touch("touchmove", [[210, 200]], { target }).prevented, true);
+    assert.notEqual(app.main.emit("wheel", { deltaX: 100, deltaY: 0, target }).prevented, true);
+  }
+  app.touch("touchstart", [[100, 200]]);
+  app.touch("touchstart", [[100, 200], [150, 200]]);
+  assert.notEqual(app.touch("touchmove", [[80, 200], [180, 200]]).prevented, true);
+  app.touch("touchend", [[80, 200]]);
+  assert.notEqual(app.touch("touchmove", [[210, 200]]).prevented, true);
+  app.cleanup();
+});
+
+test("settings releases its native touch guard on cancellation, modal opening and cleanup", () => {
+  const app = setup();
+  app.touch("touchstart", [[100, 200]]);
+  assert.equal(app.touch("touchmove", [[210, 200]]).prevented, true);
+  app.touch("touchcancel", []);
+  assert.notEqual(app.touch("touchmove", [[220, 200]]).prevented, true);
+  app.touch("touchstart", [[100, 200]]);
+  app.modal(true);
+  assert.notEqual(app.touch("touchmove", [[210, 200]]).prevented, true);
+  app.cleanup();
+  assert.equal(app.main.listeners.has("touchmove"), false);
+  const list = setup({ page: "list" });
+  assert.equal(list.main.listeners.has("touchmove"), false, "the guard is scoped to settings");
+  list.cleanup();
 });
