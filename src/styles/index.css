@@ -119,7 +119,8 @@ button { font: inherit; }
 .connection-secondary-button { border: 1px solid #d9e0e8; background: white; color: #52657a; }
 .connection-primary-button:active,.connection-secondary-button:active { transform: scale(.98); }
 
-.settings-scroll-area { min-height: 0; flex: 1; overflow-y: auto; padding: 36px 20px 64px; }
+/* Reserve horizontal drags for sidebar navigation, including when content overflows. */
+.settings-scroll-area { min-height: 0; flex: 1; overflow-x: hidden; overflow-y: auto; overscroll-behavior-x: none; padding: 36px 20px 64px; }
 .settings-container { width: min(100%,720px); margin: 0 auto; }
 .settings-title-block { display: flex; align-items: center; gap: 16px; margin-bottom: 26px; }
 .settings-title-icon { display: grid; width: 48px; height: 48px; flex: none; place-items: center; border-radius: 16px; background: var(--color-accent-50); color: var(--color-accent-700); }

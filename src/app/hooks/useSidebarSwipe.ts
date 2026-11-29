@@ -154,6 +154,30 @@ export function useSidebarSwipe(
 
     const sidebarAvailable = () => !window.matchMedia(DESKTOP_SIDEBAR_MEDIA_QUERY).matches;
 
+    // Some WebKit scroll paths can still pan an overflow-hidden horizontal axis.
+    // A non-passive touch listener reserves a single-finger horizontal gesture before
+    // native scrolling cancels its pointer stream. Pointer handlers still own navigation.
+    let settingsTouch: { x: number; y: number; axis: "x" | "y" | null } | null = null;
+    const settingsTouchStart = (event: TouchEvent) => {
+      settingsTouch = event.touches.length === 1 && sidebarAvailable() && !settingsGestureBlocked(event.target)
+        ? { x: event.touches[0].clientX, y: event.touches[0].clientY, axis: null }
+        : null;
+    };
+    const settingsTouchMove = (event: TouchEvent) => {
+      if (!settingsTouch) return;
+      if (event.touches.length !== 1 || !sidebarAvailable() || settingsGestureBlocked(event.target)) {
+        settingsTouch = null;
+        return;
+      }
+      const dx = event.touches[0].clientX - settingsTouch.x;
+      const dy = event.touches[0].clientY - settingsTouch.y;
+      if (!settingsTouch.axis && Math.max(Math.abs(dx), Math.abs(dy)) > 8) {
+        settingsTouch.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
+      }
+      if (settingsTouch.axis === "x" && event.cancelable) event.preventDefault();
+    };
+    const settingsTouchEnd = () => { settingsTouch = null; };
+
     const settleReader = (accepted: boolean) => {
       const panel = readerPanel();
       window.clearTimeout(forwardIdleTimer);
@@ -386,6 +410,9 @@ export function useSidebarSwipe(
       if (settingsGestureBlocked(event.target)) return;
       const horizontalIntent = Math.abs(event.deltaX) > Math.abs(event.deltaY) * 1.1;
       if (!horizontalIntent || event.deltaX === 0) return;
+      // Settings has no native horizontal navigation, including leftward wheel input
+      // and tiny trailing events that do not reach the sidebar's opening threshold.
+      if (page === "settings") event.preventDefault();
       // The same momentum after closing the drawer must not trigger the list's left-swipe reader
       // restoration.
       // 抽屉关闭后的同一段惯性不能继续触发列表的“左滑恢复正文”。
@@ -486,6 +513,12 @@ export function useSidebarSwipe(
     main.addEventListener("pointerup", up);
     main.addEventListener("pointercancel", up);
     main.addEventListener("wheel", wheel, { passive: false });
+    if (page === "settings") {
+      main.addEventListener("touchstart", settingsTouchStart, { passive: true });
+      main.addEventListener("touchmove", settingsTouchMove, { passive: false });
+      main.addEventListener("touchend", settingsTouchEnd);
+      main.addEventListener("touchcancel", settingsTouchEnd);
+    }
     return () => {
       window.clearTimeout(forwardIdleTimer);
       window.clearTimeout(forwardAnimationTimer);
@@ -499,6 +532,10 @@ export function useSidebarSwipe(
       main.removeEventListener("pointerup", up);
       main.removeEventListener("pointercancel", up);
       main.removeEventListener("wheel", wheel);
+      main.removeEventListener("touchstart", settingsTouchStart);
+      main.removeEventListener("touchmove", settingsTouchMove);
+      main.removeEventListener("touchend", settingsTouchEnd);
+      main.removeEventListener("touchcancel", settingsTouchEnd);
     };
   }, [backdropRef, canReopenReader, close, drawerRef, enabled, mainRef, open, page, reopenReader, sidebarOpen]);
 }
