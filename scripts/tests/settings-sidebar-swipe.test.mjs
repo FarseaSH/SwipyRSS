@@ -122,7 +122,9 @@ test("settings wheel opens sidebar but never restores the reader", () => {
   const app = setup();
   app.main.emit("wheel", { deltaX: 100, deltaY: 0 });
   assert.equal(app.counts().restored, 0);
-  app.main.emit("wheel", { deltaX: -100, deltaY: 0 });
+  app.main.emit("wheel", { deltaX: -22, deltaY: 0 });
+  assert.equal(app.counts().opened, 0);
+  app.main.emit("wheel", { deltaX: -50, deltaY: 0 });
   assert.equal(app.counts().opened, 1); app.cleanup();
 });
 
@@ -142,6 +144,18 @@ test("list retains its existing drag preview and reader restoration", () => {
   const list = setup({ page: "list" });
   list.main.emit("wheel", { deltaX: 100, deltaY: 0 });
   assert.equal(list.counts().restored, 1); list.cleanup();
+});
+
+test("list right swipe opens the sidebar at 22 pixels of trackpad movement", () => {
+  const app = setup({ page: "list" });
+  app.main.emit("wheel", { deltaX: -18, deltaY: 0 });
+  app.main.emit("wheel", { deltaX: -3, deltaY: 0 });
+  assert.equal(app.counts().opened, 0);
+  app.main.emit("wheel", { deltaX: -4, deltaY: 0 });
+  assert.equal(app.counts().opened, 1);
+  app.main.emit("wheel", { deltaX: -22, deltaY: 0 });
+  assert.equal(app.counts().opened, 1);
+  app.cleanup();
 });
 
 test("a second finger or a modal opened mid-gesture cancels settings navigation", () => {

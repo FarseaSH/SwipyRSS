@@ -270,14 +270,15 @@ function wheel(r, deltaX, deltaY = 0, options = {}) {
   return r.event("wheel", 0, 0, { deltaX, deltaY, elapsed: 16, ...options });
 }
 
-test("trackpad left swipes open once per gesture without moving the reader", () => {
+test("trackpad left swipes open at 22 pixels once per gesture without moving the reader", () => {
   const r = reader();
   r.viewport.scrollTop = 220;
-  assert.ok(wheel(r, 40).prevented);
+  assert.ok(wheel(r, 18).prevented);
+  assert.equal(r.opened(), 0);
   wheel(r, -100);
   assert.equal(r.opened(), 0, "rebound does not add distance or switch direction");
   assert.equal(r.returned(), 0);
-  wheel(r, 32);
+  wheel(r, 4);
   assert.equal(r.opened(), 1);
   wheel(r, 100, 0, { elapsed: 100 });
   wheel(r, -100, 0, { elapsed: 100 });
@@ -285,7 +286,7 @@ test("trackpad left swipes open once per gesture without moving the reader", () 
   assert.equal(r.returned(), 0);
   assert.equal(r.viewport.scrollTop, 220);
   assert.equal(r.panel.style.transform, undefined);
-  wheel(r, 80, 0, { elapsed: 200 });
+  wheel(r, 22, 0, { elapsed: 200 });
   assert.equal(r.opened(), 2, "a fresh swipe can open again");
 });
 

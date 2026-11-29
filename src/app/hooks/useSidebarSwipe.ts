@@ -4,7 +4,9 @@ import { reportGestureDebug } from "../gestureDebug";
 
 const NATIVE_HORIZONTAL_SCROLL_SELECTOR = "[data-native-horizontal-scroll]";
 const DESKTOP_SIDEBAR_MEDIA_QUERY = "(min-width: 1024px)";
-const SIDEBAR_WHEEL_OPEN_DISTANCE = 72;
+const LIST_SIDEBAR_WHEEL_OPEN_DISTANCE = 22;
+const SETTINGS_SIDEBAR_WHEEL_OPEN_DISTANCE = 72;
+const SIDEBAR_WHEEL_CLOSE_DISTANCE = 72;
 const SIDEBAR_WHEEL_IDLE_MS = 80;
 const SIDEBAR_WHEEL_TAIL_DELTA = 3;
 const READER_WHEEL_REOPEN_DISTANCE = 72;
@@ -305,7 +307,7 @@ export function useSidebarSwipe(
 
       event.preventDefault();
       dismissWheelDistance += event.deltaX;
-      if (dismissWheelDistance >= SIDEBAR_WHEEL_OPEN_DISTANCE) {
+      if (dismissWheelDistance >= SIDEBAR_WHEEL_CLOSE_DISTANCE) {
         triggerSidebarClose(false);
       }
     };
@@ -462,7 +464,8 @@ export function useSidebarSwipe(
         sidebarLastTime = now;
         sidebarOffset = Math.max(0, Math.min(284, sidebarOffset + delta));
         window.clearTimeout(sidebarIdleTimer);
-        if (sidebarOffset >= SIDEBAR_WHEEL_OPEN_DISTANCE) {
+        const openDistance = page === "list" ? LIST_SIDEBAR_WHEEL_OPEN_DISTANCE : SETTINGS_SIDEBAR_WHEEL_OPEN_DISTANCE;
+        if (sidebarOffset >= openDistance) {
           sidebarTriggered = true;
           open();
           return;

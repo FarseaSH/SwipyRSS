@@ -9,7 +9,8 @@ const POSITION_MARKER_HOLD_MS = 350;
 const TOUCH_DOUBLE_TAP_DELAY_MS = 300;
 const TOUCH_DOUBLE_TAP_DISTANCE = 24;
 const POINTER_AXIS_SLOP = 6;
-const TRACKPAD_NAVIGATION_DISTANCE = 72;
+const TRACKPAD_RETURN_DISTANCE = 72;
+const TRACKPAD_OPEN_ORIGINAL_DISTANCE = 22;
 const TRACKPAD_GESTURE_IDLE_MS = 80;
 const TRACKPAD_MOMENTUM_IDLE_MS = 180;
 const TRACKPAD_TAIL_DELTA = 3;
@@ -659,7 +660,8 @@ export function useReaderInteraction(
       }
 
       trackpadOffset += distance;
-      if (trackpadOffset < TRACKPAD_NAVIGATION_DISTANCE) return;
+      const activationDistance = eventDirection > 0 ? TRACKPAD_RETURN_DISTANCE : TRACKPAD_OPEN_ORIGINAL_DISTANCE;
+      if (trackpadOffset < activationDistance) return;
       if (eventDirection > 0) {
         triggerTrackpadReturn();
       } else {
