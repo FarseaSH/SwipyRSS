@@ -1863,10 +1863,10 @@ export default function App({ platform }: { platform: AppPlatform }) {
    */
   const openExternal = useCallback((url: string, options?: ExternalArticleOpenOptions) => {
     if (externalArticles.kind === "external") {
-      void externalArticles.open(url, options).catch((error) => notify(normalizeRssError(error).message));
-      return;
+      return externalArticles.open(url, options).catch((error) => notify(normalizeRssError(error).message));
     }
     setExternalUrl(url);
+    return Promise.resolve("opened" as const);
   }, [externalArticles, notify]);
   /**
    * Keep the underlying reader component and scroll position unchanged when closing the

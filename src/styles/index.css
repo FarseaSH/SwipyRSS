@@ -853,6 +853,17 @@ button { font: inherit; }
 .feed-read-confirm-actions > button { min-height: 42px; border-radius: 12px; cursor: pointer; }
 .feed-read-confirm-cancel { padding: 0 18px; border: 1px solid var(--color-line); background: var(--color-control); }
 .feed-read-confirm-actions > button:disabled { opacity: .6; cursor: wait; }
+.original-open-confirm {
+  position: fixed;
+  inset: 50% auto auto 50%;
+  margin: 0;
+  transform: translate(-50%, -50%);
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+}
+.original-open-confirm::backdrop { background: rgba(14,24,38,.28); }
+.original-open-same-tab { display: flex; min-height: 44px; align-items: center; justify-content: center; color: var(--color-accent-700); font-size: 13px; font-weight: 600; text-decoration: underline; }
 
 /* Settings reserves horizontal touch gestures for sidebar navigation; vertical scrolling stays native. */
 @media (max-width: 1023px) {
