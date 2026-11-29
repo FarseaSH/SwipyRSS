@@ -256,7 +256,7 @@ test("controls, editors and overflowing code blocks do not trigger navigation", 
   }
 });
 
-test("mouse, pen and trackpad cannot trigger the new action", () => {
+test("mouse and pen drags do not open the original", () => {
   for (const pointerType of ["mouse", "pen"]) {
     const r = reader();
     r.event("pointerdown", 300, 300, { pointerType });
@@ -264,9 +264,62 @@ test("mouse, pen and trackpad cannot trigger the new action", () => {
     r.event("pointerup", 150, 300, { pointerType });
     assert.equal(r.opened(), 0);
   }
+});
+
+function wheel(r, deltaX, deltaY = 0, options = {}) {
+  return r.event("wheel", 0, 0, { deltaX, deltaY, elapsed: 16, ...options });
+}
+
+test("trackpad left swipes open once per gesture without moving the reader", () => {
   const r = reader();
-  r.event("wheel", 0, 0, { deltaX: 200, deltaY: 0 });
+  r.viewport.scrollTop = 220;
+  assert.ok(wheel(r, 40).prevented);
+  wheel(r, -100);
+  assert.equal(r.opened(), 0, "rebound does not add distance or switch direction");
+  assert.equal(r.returned(), 0);
+  wheel(r, 32);
+  assert.equal(r.opened(), 1);
+  wheel(r, 100, 0, { elapsed: 100 });
+  wheel(r, -100, 0, { elapsed: 100 });
+  assert.equal(r.opened(), 1);
+  assert.equal(r.returned(), 0);
+  assert.equal(r.viewport.scrollTop, 220);
+  assert.equal(r.panel.style.transform, undefined);
+  wheel(r, 80, 0, { elapsed: 200 });
+  assert.equal(r.opened(), 2, "a fresh swipe can open again");
+});
+
+test("trackpad right swipes still return to the list", () => {
+  const r = reader();
+  wheel(r, -35);
+  wheel(r, 100);
   assert.equal(r.opened(), 0);
+  assert.equal(r.returned(), 0);
+  wheel(r, -37);
+  assert.equal(r.returned(), 1);
+  assert.equal(r.opened(), 0);
+});
+
+test("trackpad opening respects reader state, controls, and text selection", () => {
+  for (const config of [{ hasUrl: false }, { enabled: false }, { selection: true }, { control: true }]) {
+    const r = reader(config);
+    if (config.selection) r.select(true);
+    const target = config.control ? r.target("button") : r.target("link");
+    wheel(r, 100, 0, { target });
+    assert.equal(r.opened(), 0, JSON.stringify(config));
+  }
+});
+
+test("trackpad vertical scrolling, zoom and nested horizontal scrolling retain their default behavior", () => {
+  const r = reader();
+  const scroller = r.target("scroller");
+  scroller.scrollWidth = 1000;
+  const child = r.target("image", scroller);
+  assert.ok(!wheel(r, 85, 100).prevented);
+  assert.ok(!wheel(r, 100, 0, { ctrlKey: true }).prevented);
+  assert.ok(!wheel(r, 100, 0, { target: child }).prevented);
+  assert.equal(r.opened(), 0);
+  assert.equal(r.returned(), 0);
 });
 
 test("missing URL, inactive reader and text selections disable opening", () => {

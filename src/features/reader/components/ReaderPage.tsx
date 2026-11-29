@@ -70,7 +70,7 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
     if (!originalArticleUrl || !open || obscured || originalConfirmation || openingOriginalRef.current) return;
     const request = ++originalRequestRef.current;
     openingOriginalRef.current = true;
-    // Call synchronously in the release event. Only the result is handled asynchronously.
+    // Attempt the open during the gesture event so a touch release can retain user activation.
     void onOpenExternal(originalArticleUrl, { preferForeground: true }).then((result) => {
       if (request === originalRequestRef.current && result === "blocked") setOriginalConfirmation(true);
     }).catch(() => {

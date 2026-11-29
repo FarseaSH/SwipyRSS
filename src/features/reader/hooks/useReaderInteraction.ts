@@ -11,6 +11,7 @@ const TOUCH_DOUBLE_TAP_DISTANCE = 24;
 const POINTER_AXIS_SLOP = 6;
 const TRACKPAD_NAVIGATION_DISTANCE = 72;
 const TRACKPAD_GESTURE_IDLE_MS = 80;
+const TRACKPAD_MOMENTUM_IDLE_MS = 180;
 const TRACKPAD_TAIL_DELTA = 3;
 
 /**
@@ -49,15 +50,10 @@ function clearTransientTextSelection(): void {
 }
 
 /**
- * Coordinate native vertical content scrolling, keyboard paging, double-click positioning, and
- * swipe-right return and touch-only swipe-left opening. Leave vertical wheel, trackpad, and touch scrolling to the WebView; handle
- * only explicit keyboard paging, desktop/mobile double taps, and horizontal touch or trackpad
- * return gestures.
+ * Coordinate native vertical scrolling, keyboard paging, double-click positioning, and horizontal
+ * touch or trackpad gestures for returning to the list and opening the original article.
  *
- * 协调正文原生纵向滚动、键盘辅助翻屏、双击定位和右滑返回。
- *
- * 纵向滚轮、触控板和触摸拖动交还给 WebView；Hook 只接管明确的键盘
- * 翻屏、桌面/移动端双击，以及触摸或触控板的横向返回手势。
+ * 协调正文原生纵向滚动、键盘辅助翻屏、双击定位，以及触屏和触控板的右滑返回与左滑打开原文。
  */
 export function useReaderInteraction(
   viewportRef: RefObject<HTMLDivElement | null>,
@@ -77,6 +73,8 @@ export function useReaderInteraction(
   const assistDelayTimerRef = useRef<number | null>(null);
   // Keep suppression across effect re-registration when returning to the list.
   const suppressSwipeClickUntilRef = useRef(0);
+  // Keep consuming the same wheel burst if the popup confirmation re-registers the handlers.
+  const lastOriginalWheelTimeRef = useRef(-Infinity);
 
   const setDimmed = useCallback((value: boolean) => {
     setToolbarDimmed(value);
@@ -613,10 +611,10 @@ export function useReaderInteraction(
       jumpDoubleClickPosition(event.clientY);
     };
 
-    // Part 4: retain native vertical wheel scrolling; trigger return animation when horizontal
-    // trackpad movement reaches the threshold.
-    // 第四部分：垂直 wheel 原生滚动，水平触控板达到阈值后触发返回动画。
+    // Part 4: retain native vertical wheel scrolling and recognize horizontal trackpad navigation.
+    // 第四部分：保留原生纵向滚动，识别触控板横向导航。
     const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey) return;
       const horizontalIntent = Math.abs(event.deltaX) > Math.abs(event.deltaY) * 1.1
         && Math.abs(event.deltaX) > 1;
       if (!horizontalIntent) {
@@ -633,13 +631,17 @@ export function useReaderInteraction(
       cancelProgrammaticScroll();
       if (horizontalSettling) return;
       const now = performance.now();
-      const returnDelta = -event.deltaX;
-      if (now - trackpadLastTime > 180) {
+      if (now - lastOriginalWheelTimeRef.current <= TRACKPAD_MOMENTUM_IDLE_MS) {
+        lastOriginalWheelTimeRef.current = now;
+        return;
+      }
+      if (now - trackpadLastTime > TRACKPAD_MOMENTUM_IDLE_MS) {
         trackpadOffset = 0;
         trackpadDirection = 0;
       }
-      if (Math.abs(returnDelta) <= TRACKPAD_TAIL_DELTA) return;
-      const eventDirection = returnDelta > 0 ? 1 : -1;
+      const distance = Math.abs(event.deltaX);
+      if (distance <= TRACKPAD_TAIL_DELTA) return;
+      const eventDirection = event.deltaX < 0 ? 1 : -1;
       if (!trackpadDirection) trackpadDirection = eventDirection;
       trackpadLastTime = now;
       window.clearTimeout(trackpadIdleTimer);
@@ -649,11 +651,21 @@ export function useReaderInteraction(
       }, TRACKPAD_GESTURE_IDLE_MS);
       // Do not change navigation direction for reverse rebound within the same event sequence.
       // 同一事件串的反向回弹不切换导航方向。
-      if (trackpadDirection !== eventDirection || trackpadDirection < 0) return;
+      if (trackpadDirection !== eventDirection) return;
+      if (eventDirection < 0 && (!onSwipeLeft || !keyboardEnabled || isReaderGestureControl(event.target)
+        || !(window.getSelection()?.isCollapsed ?? true))) {
+        trackpadOffset = 0;
+        return;
+      }
 
-      trackpadOffset += returnDelta;
+      trackpadOffset += distance;
       if (trackpadOffset < TRACKPAD_NAVIGATION_DISTANCE) return;
-      triggerTrackpadReturn();
+      if (eventDirection > 0) {
+        triggerTrackpadReturn();
+      } else {
+        lastOriginalWheelTimeRef.current = now;
+        onSwipeLeft?.();
+      }
     };
 
     /**

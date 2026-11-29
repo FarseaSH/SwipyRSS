@@ -7,9 +7,9 @@ const executablePath = browserName === "webkit"
   ? process.env.PLAYWRIGHT_WEBKIT_EXECUTABLE : process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
 const dialogSelector = ".original-open-confirm[open]";
 
-async function openReader(browser) {
+async function openReader(browser, touch = true) {
   const context = await browser.newContext({
-    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block",
+    viewport: { width: touch ? 390 : 1600, height: touch ? 844 : 900 }, isMobile: touch, hasTouch: touch, serviceWorkers: "block",
   });
   const requests = [];
   await context.route("https://example.com/**", (route) => {
@@ -94,21 +94,29 @@ async function directOpening(browser) {
   } finally { await context.close(); }
 }
 
-async function blockedThenRetry(browser) {
-  const { context, page, errors } = await openReader(browser);
+async function blockedThenRetry(browser, input = "touch") {
+  const touch = input === "touch";
+  const { context, page, errors } = await openReader(browser, touch);
+  const swipe = touch ? () => swipeLeft(page) : () => page.mouse.wheel(96, 0);
   try {
     const position = await scrollTop(page);
     await page.evaluate(() => { window.originalBlocksRemaining = 1; });
-    await swipeLeft(page);
+    if (!touch) await page.locator(".reader-viewport").hover();
+    await swipe();
     const dialog = page.locator(dialogSelector);
     await dialog.waitFor();
     assert.equal(await dialog.evaluate((element) => element.matches(":modal")), true);
+    const { x, y, width, height } = await dialog.boundingBox();
+    const viewport = page.viewportSize();
+    assert.ok(Math.abs(x + width / 2 - viewport.width / 2) <= 1, "confirmation is centered horizontally");
+    assert.ok(Math.abs(y + height / 2 - viewport.height / 2) <= 1, "confirmation is centered vertically");
+    assert.ok(x >= 15 && y >= 15, "confirmation stays within the viewport margins");
     assert.equal(await attempts(page), 1);
     assert.equal(await scrollTop(page), position);
     assert.equal(context.pages().length, 1, "blocking never replaces the application automatically");
     if (process.env.SWIPY_TEST_SCREENSHOT) await page.screenshot({ path: process.env.SWIPY_TEST_SCREENSHOT });
-    if (browserName === "chromium") {
-      await swipeLeft(page);
+    if (!touch || browserName === "chromium") {
+      await swipe();
       assert.equal(await attempts(page), 1, "the modal blocks underlying reader swipes");
     }
     await page.keyboard.press("Tab");
@@ -123,7 +131,7 @@ async function blockedThenRetry(browser) {
     assert.equal(await page.evaluate(() => window.originalAttempts[1].active), true, "confirmation opens during user activation");
     assert.equal(await scrollTop(page), position);
     assert.deepEqual(errors, []);
-    console.log(`${browserName}: blocked swipe shows one modal, retry opens on a fresh click`);
+    console.log(`${browserName}: blocked ${input} swipe shows one modal, retry opens on a fresh click`);
   } finally { await context.close(); }
 }
 
@@ -176,6 +184,7 @@ async function sameTabFallback(browser) {
     headless: true, ...(executablePath ? { executablePath } : {}),
   });
   try {
+    await blockedThenRetry(browser, "trackpad");
     if (browserName === "chromium") await directOpening(browser);
     await blockedThenRetry(browser);
     await repeatedBlockAndCancel(browser);
