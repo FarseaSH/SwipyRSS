@@ -129,7 +129,7 @@ function scenario({ mode = "all", preview = false, page, counts, write } = {}) {
     scope: { kind: "folder", id: "folder/mixed" }, mode, previewMode: preview,
     continuation: state.continuation, articles: state.articles, feedUnreadCounts: state.counts,
     Date: { now: () => 1000 },
-    requestSequenceRef: ref(), loadMoreRequestRef: ref(), loadMoreInFlightRef: ref(true),
+    requestSequenceRef: ref(), loadMoreRequestRef: ref(), loadMorePromiseRef: ref(Promise.resolve()),
     unreadMutationVersionRef: ref(), mutationSequenceRef: ref(), latestMutationRef: ref(new Map()),
     unreadRefreshSequenceRef: ref(), unreadRefreshRequestedAtRef: ref(),
     setArticles: set("articles"),

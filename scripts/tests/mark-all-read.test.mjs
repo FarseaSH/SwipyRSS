@@ -63,7 +63,7 @@ function scenario({ mode = "all", previewMode = false, scope = { kind: "reading-
     },
     viewRef: ref("list"),
     folders: [{ id: "folder/a", feedIds: ["feed/a"] }],
-    requestSequenceRef: ref(), loadMoreRequestRef: ref(), loadMoreInFlightRef: ref(true),
+    requestSequenceRef: ref(), loadMoreRequestRef: ref(), loadMorePromiseRef: ref(Promise.resolve()),
     unreadMutationVersionRef: ref(), mutationSequenceRef: ref(), latestMutationRef: ref(new Map()),
     unreadRefreshSequenceRef: ref(), unreadRefreshRequestedAtRef: ref(),
     setArticles: set("articles"), setSelectedId: set("selected"), setContinuation: set("continuation"),

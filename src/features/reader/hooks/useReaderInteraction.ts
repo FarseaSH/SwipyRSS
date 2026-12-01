@@ -66,6 +66,7 @@ export function useReaderInteraction(
   keyboardEnabled = true,
   sideToolbar = false,
   onSwipeLeft?: () => void,
+  articleId?: string,
 ) {
   const [toolbarDimmed, setToolbarDimmed] = useState(sideToolbar);
   const animationRef = useRef<number | null>(null);
@@ -739,7 +740,7 @@ export function useReaderInteraction(
       viewport.removeEventListener("keydown", onKeyDown);
       viewport.removeEventListener("scroll", onScroll);
     };
-  }, [continuityMarkerRef, hideContinuityMarker, hidePositionMarker, keyboardEnabled, sideToolbar, onKeyboardBack, onSwipeRight, onSwipeLeft, panelRef, positionMarkerRef, setDimmed, stopAnimation, viewportRef]);
+  }, [articleId, continuityMarkerRef, hideContinuityMarker, hidePositionMarker, keyboardEnabled, sideToolbar, onKeyboardBack, onSwipeRight, onSwipeLeft, panelRef, positionMarkerRef, setDimmed, stopAnimation, viewportRef]);
 
   const resetToolbar = useCallback(() => {
     wakeToolbar();

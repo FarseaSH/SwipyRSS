@@ -389,6 +389,7 @@ export default function App({ platform }: { platform: AppPlatform }) {
   const [listHorizontalBlockKey, setListHorizontalBlockKey] = useState(0);
   const [toast, setToast] = useState("");
   const [toastSequence, setToastSequence] = useState(0);
+  const [readerLoadingNext, setReaderLoadingNext] = useState(false);
   const [externalUrl, setExternalUrl] = useState<string | null>(null);
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [settingsBackupOpen, setSettingsBackupOpen] = useState(false);
@@ -412,7 +413,7 @@ export default function App({ platform }: { platform: AppPlatform }) {
   const backdropRef = useRef<HTMLButtonElement>(null);
   const requestSequenceRef = useRef(0);
   const loadMoreRequestRef = useRef(0);
-  const loadMoreInFlightRef = useRef(false);
+  const loadMorePromiseRef = useRef<Promise<void> | undefined>(undefined);
   const mutationSequenceRef = useRef(0);
   const unreadMutationVersionRef = useRef(0);
   const unreadRefreshSequenceRef = useRef(0);
@@ -741,7 +742,7 @@ export default function App({ platform }: { platform: AppPlatform }) {
     // A new scope immediately invalidates old continuation requests and can load independently.
     // 新范围会立即使旧的 continuation 请求失效，并允许新范围独立加载。
     loadMoreRequestRef.current += 1;
-    loadMoreInFlightRef.current = false;
+    loadMorePromiseRef.current = undefined;
     setLoadingMore(false);
     setLoadingList(true);
 
@@ -793,7 +794,7 @@ export default function App({ platform }: { platform: AppPlatform }) {
     // 更换连接前先使旧账号仍在进行的列表请求失效。
     requestSequenceRef.current += 1;
     loadMoreRequestRef.current += 1;
-    loadMoreInFlightRef.current = false;
+    loadMorePromiseRef.current = undefined;
     setLoadingMore(false);
 
     try {
@@ -1011,7 +1012,7 @@ export default function App({ platform }: { platform: AppPlatform }) {
     // after refresh.
     // 当前 continuation 及其在途响应都属于旧列表，刷新后不得继续追加。
     loadMoreRequestRef.current += 1;
-    loadMoreInFlightRef.current = false;
+    loadMorePromiseRef.current = undefined;
     setLoadingMore(false);
     setLoadingList(true);
 
@@ -1169,7 +1170,7 @@ export default function App({ platform }: { platform: AppPlatform }) {
     // finishes.
     // 旧 continuation 及在途响应不能在批量操作完成后重新写回列表。
     loadMoreRequestRef.current += 1;
-    loadMoreInFlightRef.current = false;
+    loadMorePromiseRef.current = undefined;
     setLoadingMore(false);
     // All mode uses the confirmation button's busy state without covering the retained list.
     // 所有文章模式只显示确认按钮的处理状态，不显示列表加载遮罩。
@@ -1289,7 +1290,7 @@ export default function App({ platform }: { platform: AppPlatform }) {
     const oldContinuation = continuation;
     const invalidateMore = () => {
       loadMoreRequestRef.current += 1;
-      loadMoreInFlightRef.current = false;
+      loadMorePromiseRef.current = undefined;
       setLoadingMore(false);
     };
     invalidateMore();
@@ -1694,15 +1695,15 @@ export default function App({ platform }: { platform: AppPlatform }) {
    * 则保证旧 Feed 的慢响应不能混入用户后来打开的新列表。
    */
   const loadMore = useCallback(async (reason: LoadMoreReason) => {
-    if (!continuation || loadMoreInFlightRef.current) return;
+    if (!continuation) return;
+    if (loadMorePromiseRef.current) return loadMorePromiseRef.current;
 
     const requestId = ++loadMoreRequestRef.current;
     const listSequence = requestSequenceRef.current;
     const requestedContinuation = continuation;
-    loadMoreInFlightRef.current = true;
     setLoadingMore(true);
 
-    try {
+    const request = Promise.resolve().then(async () => {
       const page = previewMode
         ? getPreviewArticlePage(
           previewListArticlesRef.current.map((article) => previewArticlesRef.current.get(article.id) ?? article),
@@ -1724,10 +1725,15 @@ export default function App({ platform }: { platform: AppPlatform }) {
 
       setArticles((current) => {
         const knownIds = new Set(current.map((article) => article.id));
-        return [...current, ...page.items.filter((article) => !knownIds.has(article.id))];
+        const added = page.items.filter((article) => {
+          if (knownIds.has(article.id)) return false;
+          knownIds.add(article.id);
+          return true;
+        });
+        return added.length ? [...current, ...added] : current;
       });
       setContinuation(page.continuation);
-    } catch (error) {
+    }).catch(error => {
       const stillCurrent = requestId === loadMoreRequestRef.current
         && listSequence === requestSequenceRef.current;
       if (!stillCurrent) return;
@@ -1737,13 +1743,16 @@ export default function App({ platform }: { platform: AppPlatform }) {
       // 自动预加载保持安静；用户点击末尾重试时才展示具体错误。
       if (reason === "manual") notify(normalizeRssError(error).message);
       throw error;
-    } finally {
+    }).finally(() => {
       if (requestId === loadMoreRequestRef.current) {
-        loadMoreInFlightRef.current = false;
+        loadMorePromiseRef.current = undefined;
         setLoadingMore(false);
       }
-    }
+    });
+    loadMorePromiseRef.current = request;
+    return request;
   }, [continuation, mode, notify, previewMode, scope, rssClient]);
+  const loadMoreForReader = useCallback(() => loadMore("prefetch"), [loadMore]);
 
   /**
    * Switch to adjacent folders or feeds in stable sidebar order without wrapping at the boundaries.
@@ -1994,13 +2003,20 @@ export default function App({ platform }: { platform: AppPlatform }) {
                 toolbarPosition={toolbarPosition}
                 open={view === "reader"}
                 obscured={Boolean(externalUrl)}
+                navigationBlocked={shortcutHelpOpen || loadingList}
                 resetKey={readerResetKey}
+                listRevision={articleListRevision}
                 article={selectedArticle}
                 onBack={closeReader}
                 onSwipeBack={closeReaderFromSwipe}
                 onKeyboardBack={closeReader}
-                onPrevious={previousArticle ? () => openArticle(previousArticle.id) : undefined}
-                onNext={nextArticle ? () => openArticle(nextArticle.id) : undefined}
+                previousArticle={previousArticle}
+                nextArticle={nextArticle}
+                remainingLoaded={articles.length - selectedVisibleIndex - 1}
+                continuation={continuation}
+                onSelectArticle={openArticle}
+                onLoadMore={loadMoreForReader}
+                onLoadingNext={setReaderLoadingNext}
                 onToggleRead={() => toggleRead(selectedArticle.id)}
                 onToggleStar={() => toggleStar(selectedArticle.id)}
                 onOpenExternal={openExternal}
@@ -2018,7 +2034,7 @@ export default function App({ platform }: { platform: AppPlatform }) {
             onToast={notify}
           />
         ) : null}
-        <NotificationCenter message={toast} view={view} queue={backgroundReadQueue}/>
+        <NotificationCenter message={toast || (view === "reader" && readerLoadingNext ? "正在加载下一篇…" : "")} view={view} queue={backgroundReadQueue}/>
       </main>
       {settingsBackupOpen && <SettingsBackupDialog feeds={feeds} onExport={exportSettings} onImport={importSettings} onClose={closeSettingsBackup}/>}
       <KeyboardShortcutHelp view={view} mode={mode} swipeMarkReadMode={swipeMarkReadMode} disabled={settingsBackupOpen || Boolean(externalUrl) || loadingList} manualOpen={shortcutHelpOpen} onClose={closeShortcutHelp} onOpenSettings={openSettings}/>

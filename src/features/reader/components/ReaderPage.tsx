@@ -2,7 +2,8 @@ import { useArticleTime } from "@/lib/time/ArticleTimeProvider";
 import { formatArticleTime } from "@/lib/time/articleTime";
 import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronUp, Rss, Share2, Star, UserRound } from "lucide-react";
 import DOMPurify, { type Config as DOMPurifyConfig } from "dompurify";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
+import { flushSync } from "react-dom";
 import { useSideToolbarDismiss } from "@/components/useSideToolbarDismiss";
 import { ToolbarAnchor } from "@/components/ToolbarAnchor";
 import { FeedIcon } from "@/components/FeedIcon";
@@ -11,18 +12,27 @@ import type { ExternalArticleOpenOptions, ExternalArticleOpenResult } from "@/pl
 import { OriginalArticleDialog } from "./OriginalArticleDialog";
 import type { Article, ToolbarPosition } from "@/types";
 import { isInteractiveReaderTarget, useReaderInteraction } from "../hooks/useReaderInteraction";
+import { useReaderArticleNavigation } from "../hooks/useReaderArticleNavigation";
+import { useReaderToolbarSwipe } from "../hooks/useReaderToolbarSwipe";
 
 type Props = {
   open: boolean;
   toolbarPosition: ToolbarPosition;
   obscured?: boolean;
+  navigationBlocked?: boolean;
   resetKey: number;
+  listRevision: number;
   article: Article;
   onBack: () => void;
   onSwipeBack: () => void;
   onKeyboardBack: () => void;
-  onPrevious?: () => void;
-  onNext?: () => void;
+  previousArticle: Article | null;
+  nextArticle: Article | null;
+  remainingLoaded: number;
+  continuation?: string;
+  onSelectArticle: (id: string) => void;
+  onLoadMore: () => Promise<void>;
+  onLoadingNext: (visible: boolean) => void;
   onToggleRead: () => void;
   onToggleStar: () => void;
   onOpenExternal: (url: string, options?: ExternalArticleOpenOptions) => Promise<ExternalArticleOpenResult | void>;
@@ -35,6 +45,7 @@ const SANITIZE_OPTIONS: DOMPurifyConfig = {
   FORBID_ATTR: ["style", "srcset"],
   ALLOWED_URI_REGEXP: /^(?:(?:https?):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i,
 };
+const ARTICLE_TURN_GAP = 12;
 
 /**
  * Display sanitized article content and coordinate reading gestures, state actions, and external
@@ -42,18 +53,30 @@ const SANITIZE_OPTIONS: DOMPurifyConfig = {
  *
  * 展示清洗后的文章正文，并协调阅读手势、状态操作和外链跳转。
  */
-export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, article, onBack, onSwipeBack, onKeyboardBack, onPrevious, onNext, onToggleRead, onToggleStar, onOpenExternal, onToast }: Props) {
-  const { now, timeZone } = useArticleTime();
-  const published = formatArticleTime(article.publishedAt, now, timeZone, "reader");
+export function ReaderPage({ toolbarPosition, open, obscured = false, navigationBlocked = false, resetKey, listRevision,
+  article, onBack, onSwipeBack, onKeyboardBack, previousArticle, nextArticle, remainingLoaded, continuation,
+  onSelectArticle, onLoadMore, onLoadingNext, onToggleRead, onToggleStar, onOpenExternal, onToast }: Props) {
   const panelRef = useRef<HTMLElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
-  const documentRef = useRef<HTMLElement>(null);
-  const copyRef = useRef<HTMLDivElement>(null);
-  const contentRef = useRef<HTMLDivElement>(null);
+  const previewViewportRef = useRef<HTMLDivElement>(null);
   const continuityMarkerRef = useRef<HTMLDivElement>(null);
   const positionMarkerRef = useRef<HTMLDivElement>(null);
   const [originalConfirmation, setOriginalConfirmation] = useState(false);
+  const horizontal = toolbarPosition === "bottom";
+  const canNavigate = open && !obscured && !originalConfirmation && !navigationBlocked;
+  const { turn: pendingTurn, settling, destination, scrollTopFor, preview, rebound, navigate, cancelPending, cancelTurn, finishTurn } = useReaderArticleNavigation({
+    open, enabled: canNavigate, horizontal, articleId: article.id, resetKey, listRevision, viewportRef, previewViewportRef, previousArticle,
+    nextArticle, remainingLoaded, continuation, onSelectArticle, onLoadMore, onLoadingNext, onToast,
+  });
+  const leave = useCallback((action: () => void) => {
+    cancelPending();
+    cancelTurn();
+    action();
+  }, [cancelPending, cancelTurn]);
+  const back = useCallback(() => leave(onBack), [leave, onBack]);
+  const swipeBack = useCallback(() => leave(onSwipeBack), [leave, onSwipeBack]);
+  const keyboardBack = useCallback(() => leave(onKeyboardBack), [leave, onKeyboardBack]);
   const originalRequestRef = useRef(0);
   const openingOriginalRef = useRef(false);
   const originalArticleUrl = useMemo(
@@ -84,21 +107,30 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
     continuityMarkerRef,
     positionMarkerRef,
     panelRef,
-    onSwipeBack,
-    onKeyboardBack,
+    swipeBack,
+    keyboardBack,
     open && !obscured && !originalConfirmation,
     toolbarPosition !== "bottom",
     originalArticleUrl ? openOriginalArticle : undefined,
+    article.id,
   );
-  useSideToolbarDismiss(toolbarRef, open && !obscured && toolbarPosition !== "bottom" && !toolbarDimmed, collapseToolbar);
-  const sanitizedContent = useMemo(
-    () => sanitizeArticleHtml(article.contentHtml, article.articleUrl),
-    [article.articleUrl, article.contentHtml],
-  );
+  const toolbarSwipe = useReaderToolbarSwipe({
+    toolbarRef, panelRef, enabled: canNavigate && !toolbarDimmed, horizontal, resetKey, settling, preview, rebound,
+    cancelPreview: cancelTurn, navigate,
+  });
+  useSideToolbarDismiss(toolbarRef, canNavigate && !horizontal && !toolbarDimmed, collapseToolbar);
+  const turn = pendingTurn?.target?.id === article.id ? null : pendingTurn;
+  const previewArticle = turn?.target;
+  const turnGap = previewArticle ? ARTICLE_TURN_GAP : 0;
+  const outgoingOffset = turn ? -turn.direction * turn.progress : 0;
+  const outgoingEdge = turn?.direction === -1 ? "left" : "right";
+  const incomingEdge = outgoingEdge === "left" ? "right" : "left";
+  const rounding = turn && previewArticle ? turnRounding(horizontal, turn) : undefined;
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
-    if (viewport) viewport.scrollTop = 0;
+    const switchedArticle = destination.current === article.id;
+    destination.current = null;
 
     // The reader reuses the same DOM. Even when transparent, absolute markers from the previous
     // article can extend a short article's scrollHeight through their top and height values.
@@ -110,65 +142,32 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
       marker.style.removeProperty("top");
       marker.style.removeProperty("height");
     }
-    resetToolbar();
-  }, [article.id, resetKey, resetToolbar]);
+    if (viewport) viewport.scrollTop = switchedArticle ? scrollTopFor(article.id) : 0;
+    if (switchedArticle) wakeToolbar();
+    else resetToolbar();
+  }, [article.id, resetKey, resetToolbar, wakeToolbar, destination, scrollTopFor]);
 
-  useLayoutEffect(() => {
-    const viewport = viewportRef.current;
-    const readerDocument = documentRef.current;
-    const copy = copyRef.current;
-    const content = contentRef.current;
-    if (!viewport || !readerDocument || !copy || !content || !open) return;
-
-    // Measure the actual content, excluding the ending and bottom padding. Otherwise the added
-    // space could turn a short article into a long one and keep itself enabled after a resize.
-    // 长短判定不计入收尾区域，避免留白反过来撑长短文；图片加载和视口变化后重新测量。
-    const measure = () => {
-      const contentBottom = content.getBoundingClientRect().bottom
-        - viewport.getBoundingClientRect().top + viewport.scrollTop;
-      readerDocument.dataset.longArticle = String(contentBottom > viewport.clientHeight + 1);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(viewport);
-    observer.observe(copy);
-    return () => observer.disconnect();
-  }, [open, article.id, sanitizedContent, toolbarPosition]);
+  useEffect(() => {
+    if (open && !obscured) resetToolbar();
+  }, [open, obscured, resetToolbar]);
 
   useEffect(() => {
     if (!open || obscured) return;
-    resetToolbar();
     // Focus the content scroll wrapper so arrow keys and PageUp/PageDown work immediately.
     // 键盘焦点进入正文滚动容器，使方向键和 PageUp/PageDown 立即可用。
     const frame = window.requestAnimationFrame(() => {
       viewportRef.current?.focus({ preventScroll: true });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [open, obscured, resetKey, resetToolbar]);
-
-  useEffect(() => {
-    const viewport = viewportRef.current;
-    if (!viewport) return;
-
-    // The sanitizer removes unsafe URLs; add runtime attributes for image loading and privacy here.
-    // 清洗器负责删除危险地址；这里补上图片加载和隐私相关的运行时属性。
-    viewport.querySelectorAll<HTMLImageElement>(".reader-html img").forEach((image) => {
-      image.loading = "lazy";
-      image.referrerPolicy = "no-referrer";
-      image.decoding = "async";
-    });
-    viewport.querySelectorAll<HTMLElement>(".reader-html pre").forEach((codeBlock) => {
-      codeBlock.tabIndex = 0;
-      codeBlock.dataset.readerHorizontalScroll = "";
-      codeBlock.setAttribute("aria-label", "代码块，可左右滚动");
-    });
-  }, [sanitizedContent]);
+  }, [open, obscured, article.id, resetKey]);
 
   /**
    * Prefer system sharing; fall back to copying the actual article URL when unsupported.
    * 优先调用系统分享能力，不支持时退化为复制真实文章链接。
    */
   const share = async () => {
+    if (settling.current) return;
+    cancelPending();
     if (toolbarDimmed) { wakeToolbar(); return; }
     const shareUrl = article.articleUrl ?? location.href;
     try {
@@ -204,6 +203,8 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
    * 工具栏休眠时第一次点击只唤醒，避免用户误操作文章状态。
    */
   const act = (action: () => void) => {
+    if (settling.current) return;
+    cancelPending();
     if (toolbarDimmed) { wakeToolbar(); return; }
     action();
   };
@@ -214,20 +215,20 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
    * 文章级快捷键复用按钮回调，工具栏休眠时也立即执行。
    */
   const handleArticleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (!open || obscured || originalConfirmation || event.defaultPrevented || event.nativeEvent.isComposing || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!canNavigate || event.defaultPrevented || event.nativeEvent.isComposing || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
     if (isInteractiveReaderTarget(event.target)) return;
     const key = event.key.toLowerCase();
     if (key !== "[" && key !== "]" && key !== "enter" && key !== "s") return;
     event.preventDefault();
     wakeToolbar();
     if (key === "[" || key === "]") {
-      const navigate = key === "[" ? onPrevious : onNext;
-      if (navigate) navigate();
-      else onToast(key === "[" ? "没有上一篇文章" : "没有下一篇文章");
+      navigate(key === "[" ? -1 : 1);
     } else if (key === "enter") {
+      cancelPending();
       if (originalArticleUrl) onOpenExternal(originalArticleUrl);
       else onToast("当前文章没有可用的原文链接");
     } else {
+      cancelPending();
       onToggleStar();
     }
   };
@@ -236,6 +237,7 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
     <section
       ref={panelRef}
       data-toolbar-position={toolbarPosition}
+      data-turning={previewArticle ? "" : undefined}
       className={`reader-panel ${open ? "open" : ""} ${obscured ? "obscured" : ""}`}
       aria-hidden={!open || obscured}
       inert={!open || obscured}
@@ -244,7 +246,7 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
       <button
         className="reader-back-button"
         style={{ opacity: toolbarDimmed ? 0.48 : 1 }}
-        onClick={onBack}
+        onClick={back}
         aria-label="返回文章列表"
       ><ChevronLeft size={24}/></button>
       <div
@@ -253,43 +255,29 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
         role="group"
         aria-label="切换文章"
       >
-        <button className="reader-article-nav-button" onClick={onPrevious} disabled={!onPrevious} aria-label={onPrevious ? "上一篇文章" : "没有上一篇文章"}><ChevronUp size={20}/></button>
-        <button className="reader-article-nav-button" onClick={onNext} disabled={!onNext} aria-label={onNext ? "下一篇文章" : "没有下一篇文章"}><ChevronDown size={20}/></button>
+        <button className="reader-article-nav-button" onClick={() => navigate(-1)} disabled={!previousArticle} aria-label={previousArticle ? "上一篇文章" : "没有上一篇文章"}><ChevronUp size={20}/></button>
+        <button className="reader-article-nav-button" onClick={() => navigate(1)} disabled={!nextArticle && !continuation} aria-label={nextArticle || continuation ? "下一篇文章" : "没有下一篇文章"}><ChevronDown size={20}/></button>
       </div>
 
-      <div ref={viewportRef} className="reader-viewport" tabIndex={-1} aria-label="文章正文，可双击定位或使用方向键翻屏，[ 和 ] 切换文章，回车或触屏左滑打开原文，S 切换收藏">
-        <article ref={documentRef} className="reader-document" lang={article.language}>
-          <div ref={continuityMarkerRef} className="continuity-marker" aria-hidden="true"/>
-          <div ref={positionMarkerRef} className="position-marker" aria-hidden="true"/>
-          <div ref={copyRef} className="reader-copy">
-            <div className="mb-4 flex items-center gap-2 text-sm font-medium text-muted"><FeedIcon feedId={article.feedId} color={article.feedColor}/><span>{article.feedTitle}</span></div>
-            <h1 className="m-0 text-[27px] font-bold leading-[1.15] tracking-[-.035em] text-ink sm:text-[37px]">
-              {originalArticleUrl ? (
-                <button
-                  type="button"
-                  className="reader-title-link"
-                  title="在应用内打开原文"
-                  aria-label={`访问原文：${article.title}`}
-                  onClick={() => onOpenExternal(originalArticleUrl)}
-                >
-                  {article.title}
-                </button>
-              ) : article.title}
-            </h1>
-            <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted">
-              <span className="inline-flex items-center gap-1.5"><CalendarDays size={14} strokeWidth={1.8} aria-hidden="true"/><time dateTime={published.dateTime}>{published.label}</time></span>
-              {article.author ? <><span aria-hidden="true">·</span><span className="inline-flex items-center gap-1.5"><UserRound size={14} strokeWidth={1.8} aria-hidden="true"/><span>{article.author}</span></span></> : null}
-            </div>
-            <div ref={contentRef} className="reader-html" onClick={openContentLink} dangerouslySetInnerHTML={{ __html: sanitizedContent }}/>
-            <div className="reader-ending" aria-hidden="true">
-              <span className="reader-ending-logo"><Rss/></span>
-            </div>
-          </div>
-        </article>
-      </div>
+      {(previewArticle ? [article, previewArticle] : [article]).map(layerArticle => {
+        const active = layerArticle.id === article.id;
+        const offset = turn && !active ? turn.direction * (1 - turn.progress) : outgoingOffset;
+        const edge = turnGap ? (active ? outgoingEdge : incomingEdge) : undefined;
+        return <ReaderArticleLayer key={layerArticle.id} article={layerArticle} open={open} toolbarPosition={toolbarPosition}
+          scrollTop={scrollTopFor(layerArticle.id)}
+          layerRef={active ? viewportRef : previewViewportRef}
+          style={turn ? { ...turnStyle(horizontal, offset, turn.duration, turnGap, edge), ...rounding } : undefined}
+          onTurnEnd={!active && turn?.startProgress !== undefined ? finishTurn : undefined}
+          interaction={active ? {
+            continuityMarkerRef, positionMarkerRef, onInteract: cancelPending, onContentLink: openContentLink,
+            onOpenOriginal: originalArticleUrl ? () => { void onOpenExternal(originalArticleUrl); } : undefined,
+          } : undefined}/>;
+      })}
 
       <ToolbarAnchor position={toolbarPosition}>
-        <div ref={toolbarRef} data-toolbar-position={toolbarPosition} className={`reader-toolbar ${toolbarPosition !== "bottom" ? "side-toolbar" : ""} ${toolbarDimmed ? "dimmed" : ""}`} onClick={() => { if (toolbarDimmed) wakeToolbar(); }} aria-label={toolbarDimmed ? "点击激活阅读工具栏" : "阅读工具栏"}>
+        <div ref={toolbarRef} data-toolbar-position={toolbarPosition} className={`reader-toolbar ${!horizontal ? "side-toolbar" : ""} ${toolbarDimmed ? "dimmed" : ""}`}
+          {...toolbarSwipe} onClick={() => { if (toolbarDimmed) wakeToolbar(); }}
+          aria-label={toolbarDimmed ? "点击激活阅读工具栏" : "阅读工具栏"}>
           <button className="reader-tool" aria-label={article.isRead ? "取消已读" : "标记已读"} onClick={(e) => { e.stopPropagation(); act(onToggleRead); }}>
             <span className="reader-tool-icon" aria-hidden="true">{article.isRead ? <Check size={20}/> : <ReadStateIcon isRead={false} size={17}/>}</span>
             <span className="reader-tool-label">{article.isRead ? "取消已读" : "标记已读"}</span>
@@ -312,6 +300,158 @@ export function ReaderPage({ toolbarPosition, open, obscured = false, resetKey, 
       /> : null}
     </section>
   );
+}
+
+type ArticleLayerInteraction = {
+  continuityMarkerRef: RefObject<HTMLDivElement | null>;
+  positionMarkerRef: RefObject<HTMLDivElement | null>;
+  onInteract: () => void;
+  onContentLink: (event: MouseEvent<HTMLDivElement>) => void;
+  onOpenOriginal?: () => void;
+};
+
+/** Keep a layer mounted by article ID when it takes over the active reader. */
+function ReaderArticleLayer({ article, open, toolbarPosition, scrollTop, style, interaction, layerRef, onTurnEnd }: {
+  article: Article;
+  open: boolean;
+  toolbarPosition: ToolbarPosition;
+  scrollTop: number;
+  style?: CSSProperties;
+  interaction?: ArticleLayerInteraction;
+  layerRef: RefObject<HTMLDivElement | null>;
+  onTurnEnd?: () => void;
+}) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const documentRef = useRef<HTMLElement>(null);
+  const copyRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const active = Boolean(interaction);
+  const attachViewport = useCallback((element: HTMLDivElement | null) => {
+    viewportRef.current = element;
+    layerRef.current = element;
+  }, [layerRef]);
+
+  // A new HTML prop object makes React replace its children. Keep it stable across turns and promotion.
+  const contentMarkup = useMemo(
+    () => ({ __html: sanitizeArticleHtml(article.contentHtml, article.articleUrl) }),
+    [article.articleUrl, article.contentHtml],
+  );
+  const hasOriginal = Boolean(normalizeExternalHttpUrl(article.articleUrl));
+
+  useLayoutEffect(() => {
+    const layer = viewportRef.current;
+    if (!layer || !onTurnEnd) return;
+    const complete = (event: TransitionEvent) => {
+      if (event.target === layer && event.propertyName === "transform") flushSync(onTurnEnd);
+    };
+    layer.addEventListener("transitionend", complete);
+    return () => layer.removeEventListener("transitionend", complete);
+  }, [onTurnEnd]);
+
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    const readerDocument = documentRef.current;
+    const copy = copyRef.current;
+    const content = contentRef.current;
+    if (!viewport || !readerDocument || !copy || !content || !open) return;
+
+    // Measure through the article's positioned layout so the turn transform cannot affect the result.
+    const measure = () => {
+      readerDocument.dataset.longArticle = String(content.offsetTop + content.offsetHeight > viewport.clientHeight + 1);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    observer.observe(copy);
+    return () => observer.disconnect();
+  }, [open, contentMarkup, toolbarPosition]);
+
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    if (!active && viewport) viewport.scrollTop = scrollTop;
+  }, [active, scrollTop]);
+
+  useLayoutEffect(() => {
+    const content = contentRef.current;
+    if (active || !content) return;
+    // The visible layers can contain identical feed IDs. Restore the preview's IDs in place on activation.
+    const ids = Array.from(content.querySelectorAll("[id]"), element => ({ element, id: element.id }));
+    for (const { element } of ids) element.removeAttribute("id");
+    return () => {
+      for (const { element, id } of ids) {
+        if (content.contains(element)) element.id = id;
+      }
+    };
+  }, [active, contentMarkup]);
+
+  return (
+    <div ref={attachViewport} className={`reader-article-layer ${active ? "reader-viewport" : "reader-turn-preview"}`}
+      inert={!active} aria-hidden={!active ? true : undefined} tabIndex={active ? -1 : undefined}
+      style={style} onPointerDownCapture={interaction?.onInteract} onWheel={interaction?.onInteract} onScroll={interaction?.onInteract}
+      aria-label={active ? "文章正文，可双击定位或使用方向键翻屏，[ 和 ] 切换文章，回车或左滑打开原文，S 切换收藏" : undefined}>
+      <article ref={documentRef} className="reader-document" lang={article.language}>
+        <div ref={interaction?.continuityMarkerRef} className="continuity-marker" aria-hidden="true"/>
+        <div ref={interaction?.positionMarkerRef} className="position-marker" aria-hidden="true"/>
+        <div ref={copyRef} className="reader-copy">
+          <ReaderArticleHeader article={article} hasOriginal={hasOriginal} openOriginal={interaction?.onOpenOriginal}/>
+          <div ref={contentRef} className="reader-html" onClick={interaction?.onContentLink} dangerouslySetInnerHTML={contentMarkup}/>
+          <div className="reader-ending" aria-hidden="true"><span className="reader-ending-logo"><Rss/></span></div>
+        </div>
+      </article>
+    </div>
+  );
+}
+
+function ReaderArticleHeader({ article, hasOriginal, openOriginal }: { article: Article; hasOriginal: boolean; openOriginal?: () => void }) {
+  const { now, timeZone } = useArticleTime();
+  const published = formatArticleTime(article.publishedAt, now, timeZone, "reader");
+  return <>
+    <div className="mb-4 flex items-center gap-2 text-sm font-medium text-muted"><FeedIcon feedId={article.feedId} color={article.feedColor}/><span>{article.feedTitle}</span></div>
+    <h1 className="m-0 text-[27px] font-bold leading-[1.15] tracking-[-.035em] text-ink sm:text-[37px]">
+      {hasOriginal ? (
+        <button
+          type="button"
+          className="reader-title-link"
+          title="在应用内打开原文"
+          aria-label={`访问原文：${article.title}`}
+          onClick={openOriginal}
+        >
+          {article.title}
+        </button>
+      ) : article.title}
+    </h1>
+    <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted">
+      <span className="inline-flex items-center gap-1.5"><CalendarDays size={14} strokeWidth={1.8} aria-hidden="true"/><time dateTime={published.dateTime}>{published.label}</time></span>
+      {article.author ? <><span aria-hidden="true">·</span><span className="inline-flex items-center gap-1.5"><UserRound size={14} strokeWidth={1.8} aria-hidden="true"/><span>{article.author}</span></span></> : null}
+    </div>
+  </>;
+}
+
+function turnStyle(horizontal: boolean, offset: number, duration: number, gap: number, edge?: "left" | "right"): CSSProperties {
+  const percentage = `${offset * 100}%`;
+  const distance = gap
+    ? `calc(${percentage} ${offset < 0 ? "-" : "+"} ${Math.abs(offset * gap)}px)`
+    : `clamp(-28px, ${percentage}, 28px)`;
+  const translation = horizontal ? `translate3d(${distance}, 0, 0)` : `translate3d(0, ${distance}, 0)`;
+  // Scale only along the seam's travel axis so the top and bottom edges stay fixed.
+  const scaleCard = horizontal && edge;
+  return {
+    transform: scaleCard ? `${translation} scaleX(${1 - Math.abs(offset) * 0.025})` : translation,
+    transformOrigin: scaleCard ? `${edge} center` : undefined,
+    transition: duration ? `transform ${duration}ms cubic-bezier(.22,.61,.36,1), border-radius ${duration}ms ease-out` : "none",
+    pointerEvents: "none",
+  };
+}
+
+function turnRounding(horizontal: boolean, turn: { progress: number; duration: number; startProgress?: number }): CSSProperties {
+  const maxRadius = horizontal ? 22 : 18;
+  const progress = turn.startProgress ?? turn.progress;
+  const radius = maxRadius * Math.min(1, progress / 0.12);
+  return {
+    borderRadius: `${radius}px`,
+    animation: turn.startProgress === undefined ? undefined : `reader-turn-rounding ${turn.duration}ms ease both`,
+    "--reader-turn-radius": `${maxRadius}px`,
+  } as CSSProperties;
 }
 
 /**
@@ -349,6 +489,18 @@ function normalizeExternalHttpUrl(rawUrl?: string): string | undefined {
 function sanitizeArticleHtml(html: string, articleUrl?: string): string {
   const template = document.createElement("template");
   template.innerHTML = DOMPurify.sanitize(html, SANITIZE_OPTIONS);
+
+  template.content.querySelectorAll("pre").forEach((codeBlock) => {
+    codeBlock.tabIndex = 0;
+    codeBlock.dataset.readerHorizontalScroll = "";
+    codeBlock.setAttribute("aria-label", "代码块，可左右滚动");
+  });
+
+  template.content.querySelectorAll("img").forEach((image) => {
+    image.loading = "lazy";
+    image.referrerPolicy = "no-referrer";
+    image.decoding = "async";
+  });
 
   template.content.querySelectorAll<HTMLImageElement>("img[src]").forEach((image) => {
     try {

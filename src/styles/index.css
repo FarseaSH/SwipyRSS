@@ -480,8 +480,15 @@ button { font: inherit; }
 .mark-read-confirm-error { margin-top: 7px; color: #ad4141; font-size: 11px; font-weight: 650; line-height: 1.5; }
 @keyframes mark-read-confirm-enter { from { opacity: 0; transform: translateY(6px) scale(.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
 
-.reader-viewport { position: relative; height: 100dvh; overflow-y: auto; outline: none; touch-action: pan-y; overscroll-behavior: contain; }
+.reader-article-layer { position: absolute; inset: 0; overflow-y: auto; outline: none; background: var(--color-panel); }
+.reader-viewport { touch-action: pan-y; overscroll-behavior: contain; }
+.reader-turn-preview { pointer-events: none; }
 .reader-panel { position: absolute; inset: 0; z-index: 40; min-width: 0; overflow: hidden; background: var(--color-panel); transform: translate3d(100%,0,0); transition: transform 360ms cubic-bezier(.22,.61,.36,1); will-change: transform; pointer-events: none; }
+.reader-panel[data-turning] { background: #101114; }
+@keyframes reader-turn-rounding {
+  24%, 72% { border-radius: var(--reader-turn-radius); }
+  to { border-radius: 0; }
+}
 .reader-panel.open { transform: translate3d(0,0,0); pointer-events: auto; }
 .reader-panel.obscured > .reader-back-button,
 .reader-panel.obscured > .reader-article-nav { visibility: hidden; }
@@ -554,6 +561,7 @@ button { font: inherit; }
 
 .reader-toolbar { position: absolute; bottom: max(22px,env(safe-area-inset-bottom)); left: 50%; z-index: 35; display: flex; width: 290px; gap: 0; transform: translateX(-50%); border: 1px solid rgba(229,233,239,.96); border-radius: 999px; padding: 0; background: rgba(255,255,255,.96); box-shadow: var(--shadow-float); backdrop-filter: blur(22px); transition: width 420ms cubic-bezier(.22,1,.36,1), opacity 320ms ease, transform 420ms cubic-bezier(.22,1,.36,1), padding 420ms cubic-bezier(.22,1,.36,1), gap 420ms cubic-bezier(.22,1,.36,1), border-radius 420ms cubic-bezier(.22,1,.36,1); }
 .reader-toolbar.dimmed { width: 142px; gap: 0; padding: 0; border-radius: 999px; opacity: .48; transform: translate(-50%,8px) scale(.94); cursor: pointer; }
+.reader-toolbar:not(.dimmed) { touch-action: none; user-select: none; }
 .reader-toolbar.dimmed:has(:focus-visible) { opacity: 1; }
 .reader-tool { display: inline-flex; width: 96px; height: 74px; flex: none; flex-direction: column; align-items: center; justify-content: center; gap: 5px; overflow: hidden; border: 0; border-radius: 0; padding: 7px 8px 6px; background: transparent; color: var(--color-muted); cursor: pointer; transition: width 420ms cubic-bezier(.22,1,.36,1), height 420ms cubic-bezier(.22,1,.36,1), padding 420ms cubic-bezier(.22,1,.36,1), gap 420ms cubic-bezier(.22,1,.36,1), border-radius 420ms cubic-bezier(.22,1,.36,1), color 180ms ease, background-color 180ms ease, transform 180ms ease; }
 .reader-tool:first-child { border-radius: 999px 0 0 999px; }
