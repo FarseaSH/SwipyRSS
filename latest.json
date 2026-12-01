@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "channel": "test",
+  "version": "0.1.3-test.46677144775-1",
+  "sourceCommit": "6039073ea2572de9155f33199f2aed8df0131e89",
+  "buildId": "test-6039073ea257-46677144775-1",
+  "sourceDirty": false,
+  "createdAt": "2026-12-01T15:17:04.851Z",
+  "package": {
+    "file": "swipyrss.zip",
+    "size": 218098,
+    "sha256": "5eaab9bae4aecc103e536add58dccd9b05b51283b5035767ecdc14dcb122d72f"
+  }
+}
