@@ -17,6 +17,27 @@ testUrl.searchParams.set('preview','1');
   await page.waitForTimeout(350);
   return {context,page,errors};
  };
+ const checkQuickActions=async(menu,opensAbove)=>{
+  const group=menu.getByRole('group',{name:'快捷操作'});
+  const buttons=group.getByRole('menuitem');
+  assert.equal(await buttons.count(),2);
+  assert.equal(await buttons.first().getAttribute('aria-label'),'打开原链接');
+  assert.match(await buttons.last().getAttribute('aria-label'),/收藏/);
+  assert.equal((await group.innerText()).trim(),'');
+  const left=await buttons.first().boundingBox();const right=await buttons.last().boundingBox();
+  assert.ok(Math.abs(left.width-right.width)<1);
+  assert.ok(Math.abs(left.x+left.width-right.x)<1);
+  assert.equal(left.y,right.y);
+  assert.ok(left.height>=44 && right.height>=44);
+  const m=await menu.boundingBox();const g=await group.boundingBox();
+  const edgeGap=opensAbove?m.y+m.height-g.y-g.height:g.y-m.y;
+  assert.ok(Math.abs(edgeGap-7)<1,'quick actions touch the triggering side of the menu');
+  return g;
+ };
+ const touchFor=async({context,page})=>{
+  const cdp=await context.newCDPSession(page);
+  return (type,points)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:points.map(([x,y,id=1])=>({x,y,id})),modifiers:0});
+ };
  const {context,page,errors}=await fresh();
  const cards=()=>page.locator('.article-card:not([inert])');
  const menu=()=>page.getByRole('menu',{name:'文章操作'});
@@ -29,11 +50,16 @@ testUrl.searchParams.set('preview','1');
   const m=await menu().boundingBox();const expectedX=x+m.width>1272?x-m.width:x;const expectedY=y+m.height>792?y-m.height:y;
   assert.ok(Math.abs(m.x-Math.max(8,Math.min(expectedX,1272-m.width)))<1);
   assert.ok(Math.abs(m.y-Math.max(8,Math.min(expectedY,792-m.height)))<1);
+  await checkQuickActions(menu(),expectedY<y);
   await page.keyboard.press('Escape');
  }
- results.push('Desktop: all four placements align to the triggering coordinate and remain inside 8px margins');
+ results.push('Desktop: all four placements stay inside 8px margins and put equal icon buttons next to the pointer');
  const firstId=await cards().first().getAttribute('data-article-id');
  await right(cards().first());
+ await page.keyboard.press('Home');
+ assert.equal(await menu().getByRole('menuitem',{name:'打开原链接'}).evaluate(el=>el===document.activeElement),true);
+ await page.keyboard.press('ArrowDown');
+ assert.equal(await menu().getByRole('menuitem',{name:'收藏该文章'}).evaluate(el=>el===document.activeElement),true);
  await page.mouse.move(1230,780);
  assert.equal(await page.locator('.context-menu-active').getAttribute('data-article-id'),firstId);
  await page.keyboard.press('Escape');
@@ -84,6 +110,30 @@ testUrl.searchParams.set('preview','1');
  results.push('Expanded side toolbar consumes first right click and opens menu on the next');
  assert.deepEqual(errors,[]);
  await context.close();
+ const short=await fresh({viewport:{width:390,height:400},isMobile:true,hasTouch:true,deviceScaleFactor:1});
+ const shortCard=await short.page.locator('.article-card:not([inert])').nth(1).boundingBox();
+ const shortTouch=await touchFor(short);
+ await shortTouch('touchStart',[[shortCard.x+90,shortCard.y+20]]);
+ const shortMenu=short.page.getByRole('menu',{name:'文章操作'});
+ await shortMenu.waitFor();
+ await shortTouch('touchEnd',[]);
+ const opensAbove=(await shortMenu.boundingBox()).y<shortCard.y;
+ const quickBefore=await checkQuickActions(shortMenu,opensAbove);
+ const scrollTop=await shortMenu.locator('.article-context-items').evaluate(el=>{
+  el.scrollTop=el.scrollHeight;
+  return el.scrollTop;
+ });
+ assert.ok(scrollTop>0,'the ordinary commands scroll in a short viewport');
+ assert.deepEqual(await checkQuickActions(shortMenu,opensAbove),quickBefore);
+ await short.page.evaluate(()=>{
+  window.open=(url)=>{window.requestedArticleUrl=url;return null;};
+ });
+ await shortMenu.getByRole('menuitem',{name:'打开原链接'}).tap();
+ assert.match(await short.page.evaluate(()=>window.requestedArticleUrl),/^https?:\/\//);
+ assert.equal(await shortMenu.count(),0);
+ assert.deepEqual(short.errors,[]);
+ await short.context.close();
+ results.push('Short viewport: quick actions stay at the menu edge while other commands scroll, and tapping the link requests the original URL');
  const allTest=await fresh();const allPage=allTest.page;
  await allPage.getByRole('button',{name:'切换到所有文章',exact:true}).click();
  await allPage.waitForTimeout(250);
@@ -112,20 +162,20 @@ testUrl.searchParams.set('preview','1');
  assert.deepEqual(allTest.errors,[]);await allTest.context.close();
  // Real Chromium touch events via CDP, rather than synthetic dispatched click handlers.
  const mobile=await fresh({viewport:{width:390,height:844},isMobile:true,hasTouch:true,deviceScaleFactor:1});
- const p=mobile.page;const cdp=await mobile.context.newCDPSession(p);
- const touch=async(type,points)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:points.map(([x,y,id=1])=>({x,y,id})),modifiers:0});
+ const p=mobile.page;const touch=await touchFor(mobile);
  const a=p.locator('.article-card:not([inert])').first();let b=await a.boundingBox();let x=b.x+90,y=b.y+35;
  await touch('touchStart',[[x,y]]);await p.waitForTimeout(560);await p.getByRole('menu').waitFor();await touch('touchEnd',[]);await p.waitForTimeout(100);
  assert.equal(await p.locator('.reader-panel.open').count(),0);
  let m=await p.getByRole('menu').boundingBox();assert.ok(m.x>=12&&m.x+m.width<=378.5);
  assert.ok(Math.abs(m.x-Math.max(12,Math.min(x-m.width/2,378-m.width)))<1,'touch menu follows press horizontally');
  assert.ok(Math.abs(m.y-(b.y+b.height+12))<1,'first card menu falls below card with 12px gap');
+ await checkQuickActions(p.getByRole('menu'),false);
  await p.screenshot({path:output+'/context-menu-mobile.png'});
  await p.keyboard.press('Escape');
  assert.equal(await p.locator('.context-menu-active').count(),0);
  results.push('Touch: 500ms long press positions near contact below top card with 12px gap; release does not open reader');
  // Touching either side changes the horizontal placement but keeps the same above-card anchor.
- const lower=p.locator('.article-card:not([inert])').nth(2);const lowerBox=await lower.boundingBox();
+ const lower=p.locator('.article-card:not([inert])').nth(4);const lowerBox=await lower.boundingBox();
  let firstPlacement;
  for(const dx of [40,lowerBox.width-40]) {
   await touch('touchStart',[[lowerBox.x+dx,lowerBox.y+35]]);await p.waitForTimeout(560);
@@ -133,6 +183,7 @@ testUrl.searchParams.set('preview','1');
   const box=await p.getByRole('menu').boundingBox();
   assert.ok(Math.abs(box.x-Math.max(12,Math.min(lowerBox.x+dx-box.width/2,378-box.width)))<1);
   assert.ok(Math.abs(box.y+box.height-(lowerBox.y-12))<1,'prefer above card with 12px gap');
+  await checkQuickActions(p.getByRole('menu'),true);
   if(firstPlacement) {assert.ok(box.x>firstPlacement.x);assert.ok(Math.abs(box.y-firstPlacement.y)<1);}
   firstPlacement=box;await p.keyboard.press('Escape');
  }
