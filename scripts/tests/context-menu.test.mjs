@@ -30,10 +30,10 @@ test("Read Above includes the target and previous loaded screens, skips read ent
 test("Menu independently flips all four corners, clamps, and respects visual viewport offsets", () => {
   const viewport = { left: 0, top: 0, width: 800, height: 600 };
   for (const [x, y, left, top] of [[20, 20, 20, 20], [790, 20, 510, 20], [20, 590, 20, 350], [790, 590, 510, 350]]) {
-    assert.deepEqual({ ...contextMenuPosition(x, y, 280, 240, viewport) }, { left, top });
+    assert.deepEqual({ ...contextMenuPosition(x, y, 280, 240, viewport) }, { left, top, opensAbove: top < y });
   }
-  assert.deepEqual({ ...contextMenuPosition(0, 0, 280, 240, viewport) }, { left: 8, top: 8 });
-  assert.deepEqual({ ...contextMenuPosition(200, 110, 200, 100, { left: 100, top: 50, width: 220, height: 120 }) }, { left: 108, top: 58 });
+  assert.deepEqual({ ...contextMenuPosition(0, 0, 280, 240, viewport) }, { left: 8, top: 8, opensAbove: false });
+  assert.deepEqual({ ...contextMenuPosition(200, 110, 200, 100, { left: 100, top: 50, width: 220, height: 120 }) }, { left: 108, top: 58, opensAbove: true });
 });
 
 test("Touch menu follows the press horizontally, prefers above, and falls below near the top", () => {
@@ -42,9 +42,11 @@ test("Touch menu follows the press horizontally, prefers above, and falls below 
   const above = touchContextMenuPosition(card, 176, 230, viewport, 150);
   assert.equal(above.left, 62);
   assert.equal(above.top + 230, card.top - 12);
+  assert.equal(above.opensAbove, true);
   const below = touchContextMenuPosition({ ...card, top: 80 }, 176, 230, viewport, 150);
   assert.equal(below.left, 62);
   assert.equal(below.top, 80 + card.height + 12);
+  assert.equal(below.opensAbove, false);
   for (const [x, left] of [[40, 12], [195, 107], [350, 202]]) {
     const position = touchContextMenuPosition(card, 176, 230, viewport, x);
     assert.equal(position.left, left);
@@ -70,6 +72,7 @@ test("Touch menu respects safe viewport offsets and keeps an oversized-card fall
   const fallback = touchContextMenuPosition({ left: 20, top: 50, width: 350, height: 500 }, 176, 600, viewport);
   assert.equal(fallback.top, 62);
   assert.equal(fallback.maxHeight, 476);
+  assert.equal(fallback.opensAbove, false);
 });
 
 test("Menu component routes touch to the card, mouse to the click, and repositions on viewport changes", () => {
@@ -98,14 +101,16 @@ test("Menu component routes touch to the card, mouse to the click, and repositio
     if (input === "touch") {
       assert.equal(position.top, 62);
       assert.equal(position.left, 32);
+      assert.equal(position.opensAbove, true);
       assert.equal(menu.style.maxHeight, "176px");
       assert.ok(observed.includes(card));
       cardTop = 80;
       callbacks.get("resize")();
       assert.equal(position.top, 196);
+      assert.equal(position.opensAbove, false);
       assert.equal(menu.style.maxHeight, "242px");
     } else {
-      assert.deepEqual({ ...position }, { left: 50, top: 60 });
+      assert.deepEqual({ ...position }, { left: 50, top: 60, opensAbove: true });
       assert.equal(menu.style.maxHeight, "384px");
       assert.ok(!observed.includes(card));
     }

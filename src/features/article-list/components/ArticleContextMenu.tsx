@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { UnreadCountBadge } from "@/components/UnreadCountBadge";
 import { FeedIcon } from "@/components/FeedIcon";
 import type { Article, Feed } from "@/types";
-import { contextMenuPosition, touchContextMenuPosition } from "../contextMenu";
+import { contextMenuPosition, touchContextMenuPosition, type MenuPosition } from "../contextMenu";
 import type { ArticleMenuAnchor } from "../hooks/useArticleContextMenu";
 
 type Props = {
@@ -24,7 +24,7 @@ type Props = {
 };
 
 export function ArticleContextMenu(props: Props) {
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const [position, setPosition] = useState<MenuPosition | null>(null);
   useLayoutEffect(() => {
     const menu = props.menuRef.current;
     if (!menu) return;
@@ -58,7 +58,6 @@ export function ArticleContextMenu(props: Props) {
       }
     };
     place();
-    menu.focus({ preventScroll: true });
     const observer = new ResizeObserver(place);
     observer.observe(menu);
     if (card) observer.observe(card);
@@ -72,8 +71,38 @@ export function ArticleContextMenu(props: Props) {
       window.visualViewport?.removeEventListener("scroll", place);
     };
   }, [props.anchor, props.menuRef]);
+  const isPositioned = position !== null;
+  useLayoutEffect(() => {
+    if (isPositioned) props.menuRef.current?.focus({ preventScroll: true });
+  }, [isPositioned, props.anchor, props.menuRef]);
+
   const run = (action: () => void) => { props.onClose(); action(); };
   const feedName = props.feed?.title ?? props.article.feedTitle;
+  const starLabel = props.article.isStarred ? "取消收藏" : "收藏该文章";
+  const quickActions = (
+    <div key="quick-actions" className="article-context-quick-actions" role="group" aria-label="快捷操作">
+      <button role="menuitem" aria-label="打开原链接" title="打开原链接" disabled={!props.article.articleUrl?.trim()} onClick={() => run(props.onOpenOriginal)}>
+        <ExternalLink size={17} aria-hidden="true"/>
+      </button>
+      <button role="menuitem" aria-label={starLabel} title={starLabel} onClick={() => run(props.onStar)}>
+        <span className={`article-context-star${props.article.isStarred ? " starred" : ""}`} aria-hidden="true">
+          <Star size={17} fill={props.article.isStarred ? "currentColor" : "none"}/>
+        </span>
+      </button>
+    </div>
+  );
+  const separator = <div key="quick-separator" className="article-context-separator" role="separator"/>;
+  const menuItems = (
+    <div key="menu-items" className="article-context-items" role="presentation">
+      <button role="menuitem" disabled={!props.canMarkAbove} title={props.canMarkAbove ? undefined : "该条及上方没有未读文章"} onClick={() => run(props.onMarkAbove)}><ArrowUpToLine size={17}/><span>上方已读</span></button>
+      {props.mixed ? <>
+        <div className="article-context-separator" role="separator"/>
+        <div className="article-context-feed" title={feedName}><FeedIcon feedId={props.feed?.id}/><span className="article-context-feed-name">{feedName}</span><UnreadCountBadge count={props.feedUnreadCount}/></div>
+        <button role="menuitem" onClick={() => run(props.onMarkFeed)}><CheckCheck size={17}/><span>此 Feed 全部已读</span></button>
+        <button role="menuitem" onClick={() => run(props.onSelectFeed)}><ArrowRight size={17}/><span>前往此 Feed</span></button>
+      </> : null}
+    </div>
+  );
   return createPortal(
     <div ref={props.menuRef} className="article-context-menu" role="menu" aria-label="文章操作" tabIndex={-1}
       style={{ left: position?.left ?? 0, top: position?.top ?? 0, visibility: position ? "visible" : "hidden" }}
@@ -89,16 +118,7 @@ export function ArticleContextMenu(props: Props) {
           buttons[next]?.focus();
         } else if (event.key === "Tab") { event.preventDefault(); props.onClose(); }
       }}>
-      <button role="menuitem" disabled={!props.article.articleUrl?.trim()} onClick={() => run(props.onOpenOriginal)}><ExternalLink size={17}/><span>打开原链接</span></button>
-      <button role="menuitem" onClick={() => run(props.onStar)}><span className={`article-context-star${props.article.isStarred ? " starred" : ""}`} aria-hidden="true"><Star size={17} fill={props.article.isStarred ? "currentColor" : "none"}/></span><span>{props.article.isStarred ? "取消收藏" : "收藏该文章"}</span></button>
-      <div className="article-context-separator" role="separator"/>
-      <button role="menuitem" disabled={!props.canMarkAbove} title={props.canMarkAbove ? undefined : "该条及上方没有未读文章"} onClick={() => run(props.onMarkAbove)}><ArrowUpToLine size={17}/><span>上方已读</span></button>
-      {props.mixed ? <>
-        <div className="article-context-separator" role="separator"/>
-        <div className="article-context-feed" title={feedName}><FeedIcon feedId={props.feed?.id}/><span className="article-context-feed-name">{feedName}</span><UnreadCountBadge count={props.feedUnreadCount}/></div>
-        <button role="menuitem" onClick={() => run(props.onMarkFeed)}><CheckCheck size={17}/><span>此 Feed 全部已读</span></button>
-        <button role="menuitem" onClick={() => run(props.onSelectFeed)}><ArrowRight size={17}/><span>前往此 Feed</span></button>
-      </> : null}
+      {position?.opensAbove ? [menuItems, separator, quickActions] : [quickActions, separator, menuItems]}
     </div>, document.body,
   );
 }

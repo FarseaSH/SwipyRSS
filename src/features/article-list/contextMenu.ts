@@ -7,9 +7,10 @@ export function unreadIdsThroughArticle(articles: readonly Article[], articleId:
 }
 
 export type MenuViewport = { left: number; top: number; width: number; height: number };
+export type MenuPosition = { left: number; top: number; opensAbove: boolean };
 
 /** Touch menus follow the press horizontally and the card vertically, with a 12px gap. */
-export function touchContextMenuPosition(card: MenuViewport, width: number, height: number, viewport: MenuViewport, touchX = card.left + card.width / 2) {
+export function touchContextMenuPosition(card: MenuViewport, width: number, height: number, viewport: MenuViewport, touchX = card.left + card.width / 2): MenuPosition & { maxHeight: number } {
   const gap = 12;
   const leftEdge = viewport.left + gap;
   const topEdge = viewport.top + gap;
@@ -27,20 +28,23 @@ export function touchContextMenuPosition(card: MenuViewport, width: number, heig
   return {
     left: Math.max(leftEdge, Math.min(touchX - width / 2, rightEdge - width)),
     top: available ? (useAbove ? aboveBottom - menuHeight : belowTop) : topEdge,
+    opensAbove: available > 0 && useAbove,
     maxHeight,
   };
 }
 
 /** Flip each axis independently before clamping to the visible viewport. */
-export function contextMenuPosition(x: number, y: number, width: number, height: number, viewport: MenuViewport) {
+export function contextMenuPosition(x: number, y: number, width: number, height: number, viewport: MenuViewport): MenuPosition {
   const leftEdge = viewport.left + 8;
   const topEdge = viewport.top + 8;
   const rightEdge = viewport.left + viewport.width - 8;
   const bottomEdge = viewport.top + viewport.height - 8;
   const left = x + width > rightEdge ? x - width : x;
-  const top = y + height > bottomEdge ? y - height : y;
+  const opensAbove = y + height > bottomEdge;
+  const top = opensAbove ? y - height : y;
   return {
     left: Math.max(leftEdge, Math.min(left, rightEdge - width)),
     top: Math.max(topEdge, Math.min(top, bottomEdge - height)),
+    opensAbove,
   };
 }
