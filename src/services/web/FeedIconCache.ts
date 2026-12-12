@@ -13,6 +13,29 @@ function cacheKey(feed: Feed): string {
   return JSON.stringify([feed.id, feed.feedUrl ?? ""]);
 }
 
+function readIconBytes(blob: Blob, signal: AbortSignal): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === "function") return blob.arrayBuffer();
+
+  // Older Safari can read the same Blob through FileReader.
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    const abort = () => reader.abort();
+    const cleanup = () => signal.removeEventListener("abort", abort);
+    reader.onloadend = () => {
+      cleanup();
+      if (reader.result instanceof ArrayBuffer) resolve(reader.result);
+      else reject(reader.error ?? new Error("Unable to read feed icon bytes"));
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      reader.readAsArrayBuffer(blob);
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
+  });
+}
+
 async function fetchIcon(rawUrl: string, signal: AbortSignal): Promise<{ blob: Blob; hash: string } | null> {
   const url = new URL(rawUrl, window.location.href);
   if (url.protocol !== "https:" && url.protocol !== "http:") return null;
@@ -37,8 +60,10 @@ async function fetchIcon(rawUrl: string, signal: AbortSignal): Promise<{ blob: B
     }
 
     const blob = await response.blob();
-    if (!blob.size || !blob.type.startsWith("image/")) return null;
-    const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+    if (controller.signal.aborted || !blob.size || !blob.type.startsWith("image/")) return null;
+    const bytes = await readIconBytes(blob, controller.signal);
+    if (controller.signal.aborted) return null;
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
     const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
     if (hash === DEFAULT_FAVICON_SHA256 || controller.signal.aborted) return null;
 
