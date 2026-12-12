@@ -1000,7 +1000,7 @@ export function ArticleListPage(props: Props) {
   );
 
   return (
-    <section data-list-confirmation-open={props.toolbarPosition !== "bottom" && markReadConfirmationOpen ? "true" : undefined} className="relative flex h-dvh min-w-0 flex-col bg-canvas">
+    <section data-list-confirmation-open={props.toolbarPosition !== "bottom" && markReadConfirmationOpen ? "true" : undefined} className="article-list-page relative flex h-dvh min-w-0 flex-col bg-canvas">
       {contextMenu.menu && contextArticle ? <ArticleContextMenu
         anchor={contextMenu.menu} article={contextArticle} feed={feedsById.get(contextArticle.feedId)}
         mixed={!props.selectedFeed} canMarkAbove={contextAboveIds.length > 0} menuRef={contextMenu.menuRef}
@@ -1027,30 +1027,32 @@ export function ArticleListPage(props: Props) {
           setFeedReadError("");
           void props.onMarkFeedRead(confirmFeed.id).then(() => setConfirmFeed(null)).catch(() => setFeedReadError("操作未完成，请检查连接后重试。")).finally(() => { markingFeedRef.current = false; setMarkingFeed(false); });
         }}/>: null}
-      <header className="app-header sticky top-0 z-30 grid h-[52px] grid-cols-[36px_minmax(0,1fr)_36px] items-center gap-x-2 border-b px-4 backdrop-blur-xl sm:h-16 sm:grid-cols-[1fr_auto_1fr] sm:gap-x-0 sm:px-6">
-        <div className="justify-self-start"><button className="icon-button lg:hidden" onClick={props.onOpenSidebar} aria-label="打开侧边栏"><Menu size={20}/></button></div>
-        <div className="flex w-full min-w-0 max-w-[60vw] items-center justify-center justify-self-center gap-2 sm:w-auto sm:max-w-[45vw]">
-          <h1 className="m-0 min-w-0 truncate text-[16px] font-bold tracking-[-.02em]">
-            {feedHomepage ? (
-              <a className="list-feed-homepage block truncate" href={feedHomepage} target="_blank" rel="noopener noreferrer" title="打开来源主页" aria-label={`打开来源主页：${props.selectedFeed?.title}`} data-preserve-list-toolbar onClick={(event) => {
-                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                event.preventDefault();
-                props.onOpenExternal(feedHomepage);
-              }}>{props.selectedFeed?.title}</a>
-            ) : props.isStarredList ? "星标文章" : props.selectedFeed?.title ?? props.selectedFolder?.name ?? (props.mode === "all" ? "所有文章" : "未读文章")}
-          </h1>
-          <UnreadCountBadge count={props.unreadCount}/>
-          <SessionReadCountBadge count={props.sessionReadCount}/>
-          <SessionStarredCountBadge count={props.sessionStarredCount}/>
-        </div>
-        <div className="flex justify-self-end gap-1">
-          <button className="icon-button toolbar-mode-option header-mode-button" data-article-mode={props.mode} data-preserve-list-toolbar aria-label={props.mode === "all" ? "切换到未读文章" : "切换到所有文章"} title={props.mode === "all" ? "切换到未读文章" : "切换到所有文章"} onClick={toggleHeaderMode}>
-            {props.mode === "all" ? <Inbox size={18}/> : <ReadStateIcon className="unread-mode-icon" isRead={false} size={18}/>}
-          </button>
+      <header className="app-header sticky top-0 z-30 flex h-[52px] justify-center border-b px-4 backdrop-blur-xl sm:h-16 sm:px-6">
+        <div className="article-list-header-content grid w-full grid-cols-[36px_minmax(0,1fr)_36px] items-center gap-x-2 sm:grid-cols-[minmax(36px,1fr)_minmax(0,auto)_minmax(36px,1fr)] sm:gap-x-0">
+          <div className="justify-self-start"><button className="icon-button lg:hidden" onClick={props.onOpenSidebar} aria-label="打开侧边栏"><Menu size={20}/></button></div>
+          <div className="flex w-full min-w-0 max-w-[60vw] items-center justify-center justify-self-center gap-2 sm:w-auto sm:max-w-[45vw]">
+            <h1 className="m-0 min-w-0 truncate text-[16px] font-bold tracking-[-.02em]">
+              {feedHomepage ? (
+                <a className="list-feed-homepage block truncate" href={feedHomepage} target="_blank" rel="noopener noreferrer" title="打开来源主页" aria-label={`打开来源主页：${props.selectedFeed?.title}`} data-preserve-list-toolbar onClick={(event) => {
+                  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                  event.preventDefault();
+                  props.onOpenExternal(feedHomepage);
+                }}>{props.selectedFeed?.title}</a>
+              ) : props.isStarredList ? "星标文章" : props.selectedFeed?.title ?? props.selectedFolder?.name ?? (props.mode === "all" ? "所有文章" : "未读文章")}
+            </h1>
+            <UnreadCountBadge count={props.unreadCount}/>
+            <SessionReadCountBadge count={props.sessionReadCount}/>
+            <SessionStarredCountBadge count={props.sessionStarredCount}/>
+          </div>
+          <div className="flex justify-self-end gap-1">
+            <button className="icon-button toolbar-mode-option header-mode-button" data-article-mode={props.mode} data-preserve-list-toolbar aria-label={props.mode === "all" ? "切换到未读文章" : "切换到所有文章"} title={props.mode === "all" ? "切换到未读文章" : "切换到所有文章"} onClick={toggleHeaderMode}>
+              {props.mode === "all" ? <Inbox size={18}/> : <ReadStateIcon className="unread-mode-icon" isRead={false} size={18}/>}
+            </button>
+          </div>
         </div>
       </header>
 
-      <div className="flex min-h-0 w-full flex-1 flex-col px-3 pt-3 sm:px-6 sm:pt-5">
+      <div className="article-list-body flex min-h-0 w-full flex-1 flex-col pt-3 sm:pt-5">
         {props.selectedFolder && !props.selectedFeed ? (
           <nav
             ref={sourceNavigationRef}
