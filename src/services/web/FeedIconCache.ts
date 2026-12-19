@@ -1,5 +1,6 @@
+import { sha256 } from "js-sha256";
 import type { Feed } from "@/types";
-import { IndexedDbStore, type FeedIconRecord } from "./IndexedDbStore";
+import { IndexedDbStore, type FeedIconRecord, type StoredFeedIconRecord } from "./IndexedDbStore";
 
 const RECHECK_AFTER_MS = 24 * 60 * 60 * 1_000;
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -36,13 +37,26 @@ function readIconBytes(blob: Blob, signal: AbortSignal): Promise<ArrayBuffer> {
   });
 }
 
-async function fetchIcon(rawUrl: string, signal: AbortSignal): Promise<{ blob: Blob; hash: string } | null> {
+type IconContent = Pick<FeedIconRecord, "bytes" | "contentType" | "hash">;
+
+async function decodeIcon(blob: Blob): Promise<void> {
+  const image = new Image();
+  const url = URL.createObjectURL(blob);
+  try {
+    image.src = url;
+    await image.decode();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function fetchIcon(rawUrl: string, signal: AbortSignal): Promise<IconContent | null> {
   const url = new URL(rawUrl, window.location.href);
   if (url.protocol !== "https:" && url.protocol !== "http:") return null;
 
   const controller = new AbortController();
   const abort = () => controller.abort();
-  if (signal.aborted || !globalThis.crypto?.subtle) return null;
+  if (signal.aborted) return null;
   signal.addEventListener("abort", abort, { once: true });
   const timeout = window.setTimeout(abort, REQUEST_TIMEOUT_MS);
 
@@ -61,21 +75,22 @@ async function fetchIcon(rawUrl: string, signal: AbortSignal): Promise<{ blob: B
 
     const blob = await response.blob();
     if (controller.signal.aborted || !blob.size || !blob.type.startsWith("image/")) return null;
+
     const bytes = await readIconBytes(blob, controller.signal);
     if (controller.signal.aborted) return null;
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const subtle = globalThis.crypto?.subtle;
+    let hash: string;
+    if (typeof subtle?.digest === "function") {
+      const digest = await subtle.digest("SHA-256", bytes);
+      hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    } else {
+      // Feed icons use the digest to recognize placeholder images and identify cached content.
+      hash = sha256.create().update(new Uint8Array(bytes)).hex();
+    }
     if (hash === DEFAULT_FAVICON_SHA256 || controller.signal.aborted) return null;
 
-    const image = new Image();
-    const objectUrl = URL.createObjectURL(blob);
-    try {
-      image.src = objectUrl;
-      await image.decode();
-      return controller.signal.aborted ? null : { blob, hash };
-    } finally {
-      URL.revokeObjectURL(objectUrl);
-    }
+    await decodeIcon(blob);
+    return controller.signal.aborted ? null : { bytes, contentType: blob.type, hash };
   } finally {
     window.clearTimeout(timeout);
     signal.removeEventListener("abort", abort);
@@ -126,15 +141,37 @@ export class FeedIconCache {
     const cached = await store.loadFeedIcons(this.accountKey).catch(() => null);
     if (signal.aborted) return;
     const records = new Map(cached?.icons.map((record) => [record.key, record]));
-    for (const feed of this.feeds) {
-      const record = records.get(cacheKey(feed));
-      if (record) this.show(feed.id, record);
-    }
+    await Promise.all(this.feeds.map(async feed => {
+      const key = cacheKey(feed);
+      const record = records.get(key);
+      if (!record) return;
+
+      try {
+        let icon: IconContent;
+        if ("blob" in record) {
+          // Revalidate legacy entries so the next successful download stores bytes instead of a Blob.
+          records.delete(key);
+          const bytes = await readIconBytes(record.blob, signal);
+          if (signal.aborted) return;
+          if (!bytes.byteLength || bytes.byteLength !== record.blob.size) {
+            throw new Error("Unreadable cached feed icon");
+          }
+          icon = { bytes, contentType: record.blob.type, hash: record.hash };
+          await decodeIcon(new Blob([icon.bytes], { type: icon.contentType }));
+        } else {
+          icon = record;
+        }
+        if (!signal.aborted) this.show(feed.id, icon);
+      } catch {
+        records.delete(key);
+      }
+    }));
+    if (signal.aborted) return;
     this.publish();
     await this.refresh(records, cached?.revision, signal);
   }
 
-  private async refresh(records: Map<string, FeedIconRecord>, revision: number | undefined, signal: AbortSignal): Promise<number> {
+  private async refresh(records: ReadonlyMap<string, StoredFeedIconRecord>, revision: number | undefined, signal: AbortSignal): Promise<number> {
     const now = Date.now();
     const queue = Array.from(new Map(this.feeds.map((feed) => [feed.id, feed])).values()).flatMap((feed) => {
       const key = cacheKey(feed);
@@ -169,10 +206,15 @@ export class FeedIconCache {
     return updated;
   }
 
-  private show(feedId: string, record: FeedIconRecord): boolean {
+  private show(feedId: string, icon: IconContent): boolean {
     const previous = this.sources.get(feedId);
-    if (previous?.hash === record.hash) return false;
-    this.sources.set(feedId, { url: URL.createObjectURL(record.blob), hash: record.hash });
+    if (previous?.hash === icon.hash) return false;
+    if (!icon.bytes.byteLength || !icon.contentType.startsWith("image/")) {
+      throw new Error("Invalid cached feed icon");
+    }
+    // Rebuild a memory-backed Blob. Some Safari versions cannot render IndexedDB-backed Blobs.
+    const blob = new Blob([icon.bytes], { type: icon.contentType });
+    this.sources.set(feedId, { url: URL.createObjectURL(blob), hash: icon.hash });
     if (previous) URL.revokeObjectURL(previous.url);
     return true;
   }

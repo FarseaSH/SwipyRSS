@@ -28,13 +28,17 @@ type CacheEntryRecord = {
   lastAccessed: number;
 };
 
-export type FeedIconRecord = {
+type FeedIconMetadata = {
   accountKey: string;
   key: string;
-  blob: Blob;
   hash: string;
   checkedAt: number;
 };
+export type FeedIconRecord = FeedIconMetadata & {
+  bytes: ArrayBuffer;
+  contentType: string;
+};
+export type StoredFeedIconRecord = FeedIconRecord | (FeedIconMetadata & { blob: Blob });
 
 type FeedIconRevision = {
   accountKey: string;
@@ -131,17 +135,17 @@ export class IndexedDbStore {
     await transactionDone(writeTransaction);
   }
 
-  async loadFeedIcons(accountKey: string): Promise<{ icons: FeedIconRecord[]; revision: number }> {
+  async loadFeedIcons(accountKey: string): Promise<{ icons: StoredFeedIconRecord[]; revision: number }> {
     const database = await this.database();
     const transaction = database.transaction(FEED_ICON_STORE, "readonly");
     const [records] = await Promise.all([
-      request<Array<FeedIconRecord | FeedIconRevision>>(
+      request<Array<StoredFeedIconRecord | FeedIconRevision>>(
         transaction.objectStore(FEED_ICON_STORE).index("accountKey").getAll(accountKey),
       ),
       transactionDone(transaction),
     ]);
     return {
-      icons: records.filter((record): record is FeedIconRecord => "blob" in record),
+      icons: records.filter((record): record is StoredFeedIconRecord => "bytes" in record || "blob" in record),
       revision: records.find((record): record is FeedIconRevision => "revision" in record)?.revision ?? 0,
     };
   }
