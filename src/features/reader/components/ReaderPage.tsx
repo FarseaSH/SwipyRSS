@@ -43,7 +43,7 @@ type Props = {
 const SANITIZE_OPTIONS: DOMPurifyConfig = {
   USE_PROFILES: { html: true },
   FORBID_TAGS: ["style", "iframe", "object", "embed", "form", "svg", "math", "audio", "video"],
-  FORBID_ATTR: ["style", "srcset"],
+  FORBID_ATTR: ["style", "srcset", "data-reader-leading-heading"],
   ALLOWED_URI_REGEXP: /^(?:(?:https?):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i,
 };
 const ARTICLE_TURN_GAP = 12;
@@ -497,6 +497,17 @@ function sanitizeArticleHtml(html: string, articleUrl?: string): string {
     codeBlock.setAttribute("aria-label", "代码块，可左右滚动");
   });
 
+  template.content.querySelectorAll("table").forEach((table) => {
+    const scrollArea = document.createElement("div");
+    scrollArea.className = "reader-table-scroll";
+    scrollArea.dataset.readerHorizontalScroll = "";
+    scrollArea.tabIndex = 0;
+    scrollArea.setAttribute("role", "region");
+    scrollArea.setAttribute("aria-label", "表格，可左右滚动");
+    table.replaceWith(scrollArea);
+    scrollArea.append(table);
+  });
+
   template.content.querySelectorAll("img").forEach((image) => {
     image.loading = "lazy";
     image.referrerPolicy = "no-referrer";
@@ -535,6 +546,18 @@ function sanitizeArticleHtml(html: string, articleUrl?: string): string {
       anchor.removeAttribute("href");
     }
   });
+
+  // Follow leading content through feed wrappers, without skipping introductory text or media.
+  let opening: ParentNode = template.content;
+  while (true) {
+    const first = Array.from(opening.childNodes).find((node) =>
+      node instanceof Element || (node.nodeType === Node.TEXT_NODE && node.textContent?.trim()),
+    );
+    if (!(first instanceof Element)) break;
+    if (first.matches("h1,h2,h3,h4")) first.setAttribute("data-reader-leading-heading", "");
+    if (!first.matches("article,div,header,main,section")) break;
+    opening = first;
+  }
 
   // Remove only the final chain's bottom margins, including nested feed wrappers. The ending
   // supplies the same single gap as a normal paragraph, regardless of the last element's tag.
