@@ -1,4 +1,4 @@
-import { Rss } from "lucide-react";
+import { SwipyMark } from "./SwipyMark";
 import { createContext, useContext, useState, useSyncExternalStore } from "react";
 import type { FeedIconCache } from "@/services/web/FeedIconCache";
 
@@ -34,5 +34,5 @@ export function FeedIcon({ feedId, color, size = 14, className = "" }: Props) {
     );
   }
 
-  return <Rss className={`${classes} feed-icon-fallback`} size={size} style={{ color }} aria-hidden="true"/>;
+  return <SwipyMark className={`${classes} feed-icon-fallback`} width={size} height={size} style={{ color }} aria-hidden="true"/>;
 }

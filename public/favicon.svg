@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="SwipyRSS">
+  <defs>
+    <linearGradient id="bgGradient" x1="0%" y1="0%" x2="0%" y2="150%">
+      <stop offset="0" stop-color="#3B78B8"/>
+      <stop offset="1" stop-color="#234D78"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#bgGradient)"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#EEF5FC" stroke-width="52" d="M114 114 A284 284 0 0 1 398 398"/>
+    <path stroke="#EEF5FC" stroke-width="52" d="M114 216 A182 182 0 0 1 296 398"/>
+    <path stroke="#EEF5FC" stroke-width="50" d="M111 387 L152 346 Q160 338 168 346 L209 387"/>
+  </g>
+</svg>

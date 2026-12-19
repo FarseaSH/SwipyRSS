@@ -1,6 +1,7 @@
+import { SwipyMark } from "@/components/SwipyMark";
 import { useArticleTime } from "@/lib/time/ArticleTimeProvider";
 import { formatArticleTime } from "@/lib/time/articleTime";
-import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronUp, Rss, Share2, Star, UserRound } from "lucide-react";
+import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronUp, Share2, Star, UserRound } from "lucide-react";
 import DOMPurify, { type Config as DOMPurifyConfig } from "dompurify";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import { flushSync } from "react-dom";
@@ -395,7 +396,7 @@ function ReaderArticleLayer({ article, open, toolbarPosition, scrollTop, style, 
         <div ref={copyRef} className="reader-copy">
           <ReaderArticleHeader article={article} hasOriginal={hasOriginal} openOriginal={interaction?.onOpenOriginal}/>
           <div ref={contentRef} className="reader-html" onClick={interaction?.onContentLink} dangerouslySetInnerHTML={contentMarkup}/>
-          <div className="reader-ending" aria-hidden="true"><span className="reader-ending-logo"><Rss/></span></div>
+          <div className="reader-ending" aria-hidden="true"><span className="reader-ending-logo swipy-brand-icon"><SwipyMark/></span></div>
         </div>
       </article>
     </div>

@@ -1,4 +1,5 @@
-import { ArrowRight, Eye, Rss } from "lucide-react";
+import { SwipyMark } from "@/components/SwipyMark";
+import { ArrowRight, Eye } from "lucide-react";
 import { useMemo } from "react";
 import type { ConnectionDefaults } from "@/platform/Platform";
 import type { FreshRssConnectionInput } from "@/types";
@@ -24,7 +25,7 @@ export function ConnectPage({ connectionDefaults, onConnect, onPreview }: Props)
     <main className="connection-page">
       <div className="connection-page-glow" aria-hidden="true"/>
       <section className="connection-shell" aria-labelledby="connection-title">
-        <div className="connection-brand"><span className="connection-brand-icon"><Rss size={19}/></span><span>SwipyRSS</span></div>
+        <div className="connection-brand"><span className="connection-brand-icon swipy-brand-icon"><SwipyMark width={23} height={23}/></span><span>SwipyRSS</span></div>
         <div className="connection-card">
           <div className="connection-card-heading">
             <span className="connection-kicker">FRESHRSS CONNECTION</span>

@@ -14,6 +14,10 @@ await cp(source, join(stage, name), { recursive: true, filter: (path) => {
   const relative = path.slice(source.length).replaceAll('\\', '/');
   return !['/.git', '/.gitignore', '/static/versions', '/storage', '/imports'].some((prefix) => relative === prefix || relative.startsWith(`${prefix}/`));
 } });
+const icons = ['favicon-32x32.png', 'favicon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable.svg'];
+for (const file of icons) {
+  await cp(join(repositoryRoot, 'public', file), join(stage, name, 'static', 'icons', file));
+}
 await mkdir(join(stage, name, 'storage'));
 await mkdir(join(stage, name, 'imports'));
 const archive = join(output, `${name}-${metadata.version}.zip`);

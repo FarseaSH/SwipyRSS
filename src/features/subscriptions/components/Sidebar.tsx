@@ -1,4 +1,5 @@
-import { ChevronDown, ChevronRight, CircleDot, Inbox, Rss, Star, TriangleAlert, X } from "lucide-react";
+import { SwipyMark } from "@/components/SwipyMark";
+import { ChevronDown, ChevronRight, CircleDot, Inbox, Star, TriangleAlert, X } from "lucide-react";
 import { VersionControls } from "@/features/versions/components/VersionControls";
 import { useLayoutEffect, useRef, useState } from "react";
 import { SidebarFeedList } from "./SidebarFeedList";
@@ -229,7 +230,7 @@ export function Sidebar({ drawerRef, open, mode, feeds, folders, selectedFolderI
   return (
     <aside ref={drawerRef} className={`fixed inset-y-0 left-0 z-50 flex h-dvh min-h-0 w-[284px] flex-col overflow-hidden border-r bg-sidebar p-4 transition-transform duration-300 lg:static lg:z-0 lg:translate-x-0 ${open ? "translate-x-0" : "-translate-x-full"}`}>
       <div className="mb-5 flex h-10 items-center justify-between px-2">
-        <button type="button" className="sidebar-brand flex items-center gap-2.5 font-bold tracking-[-.02em]" aria-label="重新启动 SwipyRSS" title="重新启动 SwipyRSS" onClick={onRestart}><span className="grid size-8 place-items-center rounded-xl bg-ink text-white"><Rss size={17}/></span>SwipyRSS</button>
+        <button type="button" className="sidebar-brand flex items-center gap-2.5 font-bold tracking-[-.02em]" aria-label="重新启动 SwipyRSS" title="重新启动 SwipyRSS" onClick={onRestart}><span className="swipy-brand-icon grid size-8 place-items-center rounded-xl"><SwipyMark width={21} height={21}/></span>SwipyRSS</button>
         <button className="sidebar-close-button icon-button lg:hidden" aria-label="关闭侧边栏" onClick={onClose}><X size={18}/></button>
       </div>
       <nav className="space-y-1" aria-label="主要导航">
