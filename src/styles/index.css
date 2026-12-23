@@ -548,6 +548,16 @@ button { font: inherit; }
 .reader-html blockquote { margin: 26px 0; border-inline-start: 3px solid #d1d1d1; border-radius: 0 12px 12px 0; padding: 14px 18px; background: #f5f5f5; color: #525252; font-weight: 400; line-height: 1.75; }
 .reader-html blockquote > :first-child { margin-top: 0; }
 .reader-html blockquote > :last-child { margin-bottom: 0; }
+.reader-html blockquote a,
+.reader-html blockquote a:visited { color: #404040; font-weight: 600; }
+@media (hover: hover) and (pointer: fine) {
+  .reader-html blockquote a:hover { color: #262626; text-decoration-thickness: .11em; }
+}
+@media (hover: none), (pointer: coarse) {
+  .reader-html blockquote a.touch-pressed { color: #262626; text-decoration-thickness: .11em; }
+}
+.reader-html blockquote code:not(pre code) { background: #e7e7e7; color: #404040; }
+.reader-html blockquote a code:not(pre code) { color: inherit; }
 .reader-html .reader-table-scroll { max-width: 100%; margin: 24px 0; overflow-x: auto; overscroll-behavior-inline: contain; }
 .reader-html .reader-table-scroll:focus-visible { outline: 2px solid var(--color-accent-600); outline-offset: 2px; }
 .reader-html .reader-table-scroll table { min-width: 100%; text-align: start; }
